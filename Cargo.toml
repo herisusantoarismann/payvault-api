@@ -1,0 +1,39 @@
+[package]
+name = "payvault-api"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "api"
+path = "src/bin/api.rs"
+
+[[bin]]
+name = "worker"
+path = "src/bin/worker.rs"
+
+[dependencies]
+axum = { version = "0.8", features = ["macros"] }
+tokio = { version = "1", features = ["full"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "trace", "request-id", "timeout"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "uuid", "chrono", "macros"] }
+redis = { version = "0.27", features = ["tokio-comp", "connection-manager"] }
+moka = { version = "0.12", features = ["future"] }   # L1 In-Memory LRU Cache
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+argon2 = "0.5"                                       # Hash password aman
+jsonwebtoken = "9"                                   # Access/Refresh JWT
+sha2 = "0.10"                                        # Payload hash SHA-256
+hmac = "0.12"                                        # Webhook HMAC-SHA256
+hex = "0.4"
+subtle = "2.6"                                       # Constant-time comparison (anti timing attack)
+reqwest = { version = "0.12", features = ["json"] }  # Call API eksternal + timeout
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
+dotenvy = "0.15"
+thiserror = "2"
+utoipa = { version = "5", features = ["axum_extras", "chrono", "uuid"] }
+utoipa-swagger-ui = { version = "9", features = ["axum"] }
+validator = { version = "0.20", features = ["derive"] }

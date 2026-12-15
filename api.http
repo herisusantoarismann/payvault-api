@@ -1,0 +1,80 @@
+### Koleksi Test Request (Pengganti Postman)
+### Cara pakai di VS Code / Cursor: install extension "REST Client" (humao.rest-client),
+### lalu klik tombol "Send Request" di atas masing-masing blok ###
+
+@baseUrl = http://127.0.0.1:8080
+
+### 1. Health Probes
+GET {{baseUrl}}/healthz
+
+###
+GET {{baseUrl}}/readyz
+
+### 2. Auth — Register & Login (Cookie HttpOnly tersimpan otomatis di REST Client!)
+POST {{baseUrl}}/api/auth/register
+Content-Type: application/json
+
+{
+  "email": "budi@example.com",
+  "password": "PasswordKuat123!"
+}
+
+###
+POST {{baseUrl}}/api/auth/login
+Content-Type: application/json
+
+{
+  "email": "budi@example.com",
+  "password": "PasswordKuat123!"
+}
+
+### 3. Products — Search pg_trgm + ETag
+GET {{baseUrl}}/api/products?q=lap
+
+###
+# Ganti ETag sesuai hasil response sebelumnya untuk tes 304 Not Modified
+GET {{baseUrl}}/api/products
+If-None-Match: "v1"
+
+### 4. Checkout — Wajib Idempotency-Key (Ganti UUID baru tiap transaksi berbeda!)
+POST {{baseUrl}}/api/checkout
+Content-Type: application/json
+Idempotency-Key: 550e8400-e29b-41d4-a716-446655440000
+
+{
+  "items": [
+    { "productId": 1, "qty": 1 }
+  ],
+  "expectedTotal": 1500000
+}
+
+### 5. Orders — Cursor Pagination & Cancel (Optimistic Lock If-Match)
+GET {{baseUrl}}/api/orders?limit=10
+
+###
+# Ganti ORDER_ID dengan UUID order asli, dan If-Match dengan versi order saat ini
+POST {{baseUrl}}/api/orders/ORDER_ID/cancel
+If-Match: "1"
+
+### 6. Wallet & Transfer Double-Entry Ledger
+GET {{baseUrl}}/api/wallet
+
+###
+POST {{baseUrl}}/api/wallet/transfer
+Content-Type: application/json
+Idempotency-Key: 660e8400-e29b-41d4-a716-446655440001
+
+{
+  "toAccountId": "TARGET_ACCOUNT_UUID",
+  "amount": 50000
+}
+
+### 7. Simulasi Webhook Payment Gateway (Hitung HMAC-SHA256 dulu di script/test)
+POST {{baseUrl}}/api/webhooks/payment
+Content-Type: application/json
+X-Signature: sha256=REPLACE_WITH_VALID_HMAC_HEX
+
+{
+  "orderId": "ORDER_ID",
+  "status": "PAID"
+}
