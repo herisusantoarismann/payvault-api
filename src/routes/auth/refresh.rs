@@ -14,7 +14,7 @@ use crate::{
 #[utoipa::path(
     post,
     path = "/api/auth/refresh",
-    tag = "Refresh Token",
+    tag = "Auth",
     responses(
         (status = 200, description = "Successfully refreshed token", body = MessageResponse),
         (status = 401, description = "Unauthorized", body = ErrorResponse)

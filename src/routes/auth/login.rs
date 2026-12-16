@@ -58,7 +58,7 @@ pub struct UserLoginResponse {
 #[utoipa::path(
     post,
     path = "/api/auth/login",
-    tag = "Login User",
+    tag = "Auth",
     request_body = UserLoginRequest,
     responses(
         (status = 200, description = "Successfully Login", body = ApiResponse<UserLoginResponse>),

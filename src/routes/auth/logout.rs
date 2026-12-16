@@ -18,7 +18,7 @@ use crate::{
 #[utoipa::path(
     post,
     path = "/api/auth/logout",
-    tag = "Logout User",
+    tag = "Auth",
     responses(
         (status = 200, description = "Successfully logged out", body = MessageResponse),
         (status = 401, description = "Unauthorized", body = ErrorResponse)

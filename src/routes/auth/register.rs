@@ -74,7 +74,7 @@ struct UserRow {
 #[utoipa::path(
     post,
     path = "/api/auth/register",
-    tag = "Register User",
+    tag = "Auth",
     request_body = UserRegisterRequest,
     responses(
         (status = 201, description = "Successfully Register User", body = ApiResponse<UserRegisterResponse>),
