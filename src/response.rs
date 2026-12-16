@@ -59,15 +59,37 @@ impl<T: Serialize> ApiResponse<T> {
     }
 }
 
+/// Standard envelope for message-only JSON responses (no `data` field).
+#[derive(Debug, Serialize, ToSchema)]
+pub struct MessageResponse {
+    /// Indicates whether the request succeeded.
+    #[schema(example = true)]
+    pub success: bool,
+
+    /// Human-readable summary message.
+    #[schema(example = "OK")]
+    pub message: String,
+}
+
 impl ApiResponse<()> {
-    /// Returns a response with only status and message (no `data` field).
-    pub fn message(status: StatusCode, message: impl Into<String>) -> (StatusCode, Json<Self>) {
+    /// Returns `200 OK` with only a message (no `data` field).
+    pub fn ok_message(message: impl Into<String>) -> Json<MessageResponse> {
+        Json(MessageResponse {
+            success: true,
+            message: message.into(),
+        })
+    }
+
+    /// Returns a custom status code with only a message (no `data` field).
+    pub fn message(
+        status: StatusCode,
+        message: impl Into<String>,
+    ) -> (StatusCode, Json<MessageResponse>) {
         (
             status,
-            Json(Self {
+            Json(MessageResponse {
                 success: status.is_success(),
                 message: message.into(),
-                data: None,
             }),
         )
     }

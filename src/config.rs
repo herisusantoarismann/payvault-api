@@ -8,6 +8,8 @@ pub struct AppState {
     pub db: PgPool,
     pub redis: ConnectionManager,
     pub is_shutting_down: Arc<AtomicBool>,
+    pub jwt_access_secret: String,
+    pub jwt_refresh_secret: String,
 }
 
 impl AppState {
@@ -17,6 +19,8 @@ impl AppState {
         let db_max_connections = std::env::var("DB_MAX_CONNECTIONS")
             .unwrap_or_else(|_| "20".to_string())
             .parse::<u32>()?;
+        let jwt_access_secret = std::env::var("JWT_ACCESS_SECRET")?;
+        let jwt_refresh_secret = std::env::var("JWT_REFRESH_SECRET")?;
 
         let db = PgPoolOptions::new()
             .max_connections(db_max_connections)
@@ -30,6 +34,8 @@ impl AppState {
             db,
             redis,
             is_shutting_down: Arc::new(AtomicBool::new(false)),
+            jwt_access_secret,
+            jwt_refresh_secret,
         })
     }
 }
