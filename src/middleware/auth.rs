@@ -47,3 +47,36 @@ impl FromRequestParts<AppState> for AuthUser {
         })
     }
 }
+
+pub struct AdminUser {
+    pub user_id: Uuid,
+    pub jti: Uuid,
+    pub exp: usize,
+}
+
+impl FromRequestParts<AppState> for AdminUser {
+    type Rejection = AppError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let auth = AuthUser::from_request_parts(parts, state).await?;
+
+        let role: Option<String> =
+            sqlx::query_scalar("SELECT role FROM users WHERE id = $1 AND deleted_at IS NULL")
+                .bind(auth.user_id)
+                .fetch_optional(&state.db)
+                .await?;
+
+        match role.as_deref() {
+            Some("ADMIN") => Ok(Self {
+                user_id: auth.user_id,
+                jti: auth.jti,
+                exp: auth.exp,
+            }),
+            Some(_) => Err(AppError::Forbidden("Akses ditolak: khusus Admin".into())),
+            None => Err(AppError::Unauthorized("User tidak aktif".into())),
+        }
+    }
+}
