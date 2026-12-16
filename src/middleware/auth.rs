@@ -1,0 +1,49 @@
+use axum::{extract::FromRequestParts, http::request::Parts};
+use jsonwebtoken::{decode, DecodingKey, Validation};
+use redis::AsyncCommands;
+use uuid::Uuid;
+
+use crate::{
+    config::AppState,
+    error::AppError,
+    routes::auth::{extract_cookie, Claims},
+};
+
+pub struct AuthUser {
+    pub user_id: Uuid,
+    pub jti: Uuid,
+    pub exp: usize,
+}
+
+impl FromRequestParts<AppState> for AuthUser {
+    type Rejection = AppError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let access_token = extract_cookie(&parts.headers, "access_token")
+            .ok_or_else(|| AppError::Unauthorized("Akses token tidak ditemukan".into()))?;
+
+        let token_data = decode::<Claims>(
+            &access_token,
+            &DecodingKey::from_secret(state.jwt_access_secret.as_bytes()),
+            &Validation::default(),
+        )
+        .map_err(|_| AppError::Unauthorized("Token tidak valid".into()))?;
+
+        let mut redis_conn = state.redis.clone();
+        let blacklisted: bool = redis_conn
+            .exists(format!("blacklist:{}", token_data.claims.jti))
+            .await?;
+        if blacklisted {
+            return Err(AppError::Unauthorized("Token Sudah dicabut".into()));
+        }
+
+        Ok(Self {
+            user_id: token_data.claims.sub,
+            jti: token_data.claims.jti,
+            exp: token_data.claims.exp,
+        })
+    }
+}
