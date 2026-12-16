@@ -6,7 +6,7 @@ pub mod response;
 pub mod routes;
 
 use axum::{
-    routing::{delete, get, post},
+    routing::{delete, get, patch, post},
     Router,
 };
 use utoipa::OpenApi;
@@ -17,8 +17,8 @@ use crate::config::AppState;
 /// OpenAPI specification generated from Axum route handlers and schemas.
 #[derive(OpenApi)]
 #[openapi(
-    paths(routes::health::healthz, routes::health::readyz, routes::auth::register_user, routes::auth::login_user, routes::auth::refresh_token, routes::auth::logout_user, routes::users::delete_user, routes::products::get_products),
-    components(schemas(routes::health::HealthResponse, routes::health::ReadyResponse, routes::auth::UserRegisterRequest, routes::auth::UserRegisterResponse, routes::auth::AccountResponse, routes::auth::UserLoginRequest, routes::products::ProductItem, routes::products::ProductListResponse)),
+    paths(routes::health::healthz, routes::health::readyz, routes::auth::register_user, routes::auth::login_user, routes::auth::refresh_token, routes::auth::logout_user, routes::users::delete_user, routes::products::get_products, routes::products::update_product_price),
+    components(schemas(routes::health::HealthResponse, routes::health::ReadyResponse, routes::auth::UserRegisterRequest, routes::auth::UserRegisterResponse, routes::auth::AccountResponse, routes::auth::UserLoginRequest, routes::products::ProductItem, routes::products::ProductListResponse, routes::products::UpdateProductPriceRequest)),
     tags(
         (name = "Health", description = "Liveness probes"),
         (name = "Ready", description = "Readiness probes"),
@@ -42,6 +42,10 @@ pub fn build_app(state: AppState) -> Router {
         .route("/api/users/me", delete(routes::users::delete_user))
         // product
         .route("/api/products", get(routes::products::get_products))
+        .route(
+            "/api/admin/products/{id}",
+            patch(routes::products::update_product_price),
+        )
         .with_state(state)
         .merge(SwaggerUi::new("/docs").url("/api-docs/openapi.json", ApiDoc::openapi()))
 }

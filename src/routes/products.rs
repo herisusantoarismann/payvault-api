@@ -1,13 +1,15 @@
 use crate::{
     config::AppState,
-    error::AppResult,
-    infra::cache::{compute_etag, get_or_load},
+    error::{AppError, AppResult},
+    infra::cache::{compute_etag, get_or_load, invalidate_products},
+    middleware::auth::AdminUser,
     response::{ApiResponse, ErrorResponse},
 };
 use axum::{
-    extract::{Query, State},
+    extract::{Path, Query, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
+    Json,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::prelude::FromRow;
@@ -49,6 +51,12 @@ pub struct ProductListResponse {
     /// Pass this value as `?cursor=` to fetch the next page (`null` if no more items).
     #[schema(example = 20)]
     pub next_cursor: Option<i32>,
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct UpdateProductPriceRequest {
+    price_idr: Option<i64>,
+    stock: Option<i32>,
 }
 
 /// List products with trigram search and cursor pagination (infinite scroll).
@@ -139,4 +147,61 @@ pub async fn get_products(
         ApiResponse::ok(payload),
     )
         .into_response())
+}
+
+#[utoipa::path(
+    patch,
+    path = "/api/admin/products/{id}",
+    tag = "Products",
+    params(
+        ("id" = i32, Path, description = "ID produk yang akan diupdate")
+    ),
+    request_body = UpdateProductPriceRequest,
+    responses(
+        (status = 200, description = "Harga atau stock berhasil diupdate", body = ApiResponse<ProductItem>),
+        (status = 400, description = "Bad Request", body = ErrorResponse),
+        (status = 401, description = "Unauthorized", body = ErrorResponse),
+        (status = 403, description = "Forbidden", body = ErrorResponse),
+        (status = 404, description = "Not Found", body = ErrorResponse),
+    )
+)]
+pub async fn update_product_price(
+    State(state): State<AppState>,
+    _auth: AdminUser,
+    Path(product_id): Path<i32>,
+    Json(payload): Json<UpdateProductPriceRequest>,
+) -> AppResult<Json<ApiResponse<ProductItem>>> {
+    if payload.price_idr.is_none() && payload.stock.is_none() {
+        return Err(AppError::BadRequest(
+            "Minimal isi price_idr atau stock".into(),
+        ));
+    }
+    if matches!(payload.price_idr, Some(p) if p < 0) || matches!(payload.stock, Some(s) if s < 0) {
+        return Err(AppError::BadRequest(
+            "Format harga atau stok tidak boleh negatif".into(),
+        ));
+    }
+
+    let updated_product = sqlx::query_as::<_, ProductItem>(
+        r#"
+            UPDATE products
+            SET
+                price_idr = COALESCE($1, price_idr),
+                stock = COALESCE($2, stock),
+                version = version + 1,
+                updated_at = NOW()
+            WHERE id = $3
+            RETURNING id, name, price_idr, stock
+        "#,
+    )
+    .bind(payload.price_idr)
+    .bind(payload.stock)
+    .bind(product_id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Product tidak ditemukan".into()))?;
+
+    invalidate_products(&state.redis).await;
+
+    Ok(ApiResponse::ok(updated_product))
 }
