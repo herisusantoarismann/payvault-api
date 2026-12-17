@@ -3,6 +3,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use validator::{ValidationErrors, ValidationErrorsKind};
 
 use crate::response::{ErrorDetail, ErrorResponse};
 
@@ -47,6 +48,46 @@ pub enum AppError {
 
     #[error("internal server error: {0}")]
     Internal(String),
+}
+
+fn collect_validation_messages(errors: &ValidationErrors, out: &mut Vec<String>) {
+    for (field, kind) in errors.errors() {
+        match kind {
+            ValidationErrorsKind::Field(field_errors) => {
+                for err in field_errors {
+                    let msg = err
+                        .message
+                        .as_ref()
+                        .map(|m| m.to_string())
+                        .unwrap_or_else(|| format!("Invalid value for {field}"));
+                    if !out.contains(&msg) {
+                        out.push(msg);
+                    }
+                }
+            }
+            ValidationErrorsKind::Struct(nested) => {
+                collect_validation_messages(nested, out);
+            }
+            ValidationErrorsKind::List(items) => {
+                for nested in items.values() {
+                    collect_validation_messages(nested, out);
+                }
+            }
+        }
+    }
+}
+
+impl From<ValidationErrors> for AppError {
+    fn from(errors: ValidationErrors) -> Self {
+        let mut messages = Vec::new();
+        collect_validation_messages(&errors, &mut messages);
+        let joined = if messages.is_empty() {
+            "Invalid request payload".to_string()
+        } else {
+            messages.join("; ")
+        };
+        AppError::BadRequest(joined)
+    }
 }
 
 impl IntoResponse for AppError {
@@ -117,5 +158,35 @@ impl IntoResponse for AppError {
         };
 
         (status, Json(body)).into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use validator::Validate;
+
+    #[derive(Validate)]
+    struct Item {
+        #[validate(range(min = 1, message = "Item quantity must be at least 1"))]
+        qty: i32,
+    }
+
+    #[derive(Validate)]
+    struct Payload {
+        #[validate(nested)]
+        items: Vec<Item>,
+    }
+
+    #[test]
+    fn validation_error_strips_internal_field_path() {
+        let p = Payload {
+            items: vec![Item { qty: 0 }],
+        };
+        let app_err: AppError = p.validate().unwrap_err().into();
+        assert!(matches!(
+            app_err,
+            AppError::BadRequest(ref msg) if msg == "Item quantity must be at least 1"
+        ));
     }
 }
