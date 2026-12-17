@@ -49,7 +49,7 @@ pub struct ProductCheckoutItem {
     #[schema(example = 17)]
     pub product_id: i32,
 
-    #[validate(range(min = 1, message = "Jumlah pesanan tidak boleh kosong."))]
+    #[validate(range(min = 1, message = "Item quantity must be at least 1"))]
     #[schema(example = 2)]
     pub qty: i32,
 }
@@ -60,7 +60,7 @@ pub struct IdempotencyKey(pub Uuid);
 #[serde(rename_all = "camelCase")]
 pub struct ProductCheckoutRequest {
     #[validate(
-        length(min = 1, message = "Jumlah pesanan tidak boleh kosong."),
+        length(min = 1, message = "Order must contain at least 1 item"),
         nested
     )]
     pub items: Vec<ProductCheckoutItem>,
@@ -122,10 +122,12 @@ pub fn extract_idempotency_key(headers: &HeaderMap) -> AppResult<Uuid> {
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| AppError::BadRequest("Header Idempotency-Key wajib diisi".into()))?;
+        .ok_or_else(|| {
+            AppError::BadRequest("Missing required Idempotency-Key header".into())
+        })?;
 
     Uuid::parse_str(raw)
-        .map_err(|_| AppError::BadRequest("Idempotency-Key harus berupa UUID valid".into()))
+        .map_err(|_| AppError::BadRequest("Idempotency-Key must be a valid UUID".into()))
 }
 
 pub fn check_no_duplicates(items: &[ProductCheckoutItem]) -> AppResult<()> {
@@ -134,7 +136,7 @@ pub fn check_no_duplicates(items: &[ProductCheckoutItem]) -> AppResult<()> {
     for item in items {
         if !seen.insert(item.product_id) {
             return Err(AppError::BadRequest(format!(
-                "productId {} tidak boleh duplikat",
+                "Duplicate product ID {} in checkout items",
                 item.product_id
             )));
         }
@@ -145,7 +147,7 @@ pub fn check_no_duplicates(items: &[ProductCheckoutItem]) -> AppResult<()> {
 
 pub fn compute_payload_hash<T: Serialize>(data: &T) -> AppResult<String> {
     let json_bytes = serde_json::to_vec(data)
-        .map_err(|e| AppError::Internal(format!("Gagal serialize payload: {e}")))?;
+        .map_err(|e| AppError::Internal(format!("Failed to serialize payload: {e}")))?;
     let hash_bytes = Sha256::digest(&json_bytes);
     Ok(hex::encode(hash_bytes))
 }
@@ -215,7 +217,10 @@ async fn create_order_tx1(
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| {
-            AppError::BadRequest(format!("Stok product {} tidak mencukupi", item.product_id))
+            AppError::BadRequest(format!(
+                "Insufficient stock for product {}",
+                item.product_id
+            ))
         })?;
 
         let subtotal = product.price_idr * (item.qty as i64);
@@ -231,7 +236,7 @@ async fn create_order_tx1(
 
     if total_amount != payload.expected_total {
         return Err(AppError::Conflict(
-            "Harga telah berubah, silahkan coba lagi".into(),
+            "Product prices have changed, please review your total and try again".into(),
         ));
     }
 
@@ -267,22 +272,22 @@ async fn create_order_tx1(
     Ok((order_id, total_amount, checkout_items))
 }
 
-/// Membuat order checkout, memotong stok secara atomik, dan menghasilkan URL pembayaran.
+/// Creates a checkout order, reserves stock atomically, and generates a payment URL.
 #[utoipa::path(
     post,
     path = "/api/checkout",
     tag = "Orders",
     params(
-        ("Idempotency-Key" = Uuid, Header, description = "UUID v4 unik per percobaan checkout untuk mencegah order ganda")
+        ("Idempotency-Key" = Uuid, Header, description = "Unique UUID v4 per checkout attempt to prevent duplicate orders")
     ),
     request_body = ProductCheckoutRequest,
     responses(
-        (status = 201, description = "Order berhasil dibuat dan menunggu pembayaran (atau replay dari idempotency cache)", body = ApiResponse<ProductCheckoutResponse>),
-        (status = 400, description = "Payload tidak valid, Idempotency-Key kosong/tidak valid, productId duplikat, atau stok tidak cukup", body = ErrorResponse),
+        (status = 201, description = "Order created and awaiting payment (or replayed from idempotency cache)", body = ApiResponse<ProductCheckoutResponse>),
+        (status = 400, description = "Invalid payload, missing/invalid Idempotency-Key, duplicate productId, or insufficient stock", body = ErrorResponse),
         (status = 401, description = "Unauthorized", body = ErrorResponse),
-        (status = 409, description = "Harga berubah (expectedTotal tidak cocok), checkout masih diproses, atau percobaan sebelumnya gagal", body = ErrorResponse),
-        (status = 422, description = "Idempotency-Key sudah dipakai dengan payload berbeda", body = ErrorResponse),
-        (status = 503, description = "Payment gateway tidak tersedia atau circuit breaker terbuka", body = ErrorResponse),
+        (status = 409, description = "Price changed (expectedTotal mismatch), checkout still processing, or prior attempt failed", body = ErrorResponse),
+        (status = 422, description = "Idempotency-Key reused with a different payload", body = ErrorResponse),
+        (status = 503, description = "Payment gateway unavailable or circuit breaker open", body = ErrorResponse),
     )
 )]
 pub async fn checkout_products(
@@ -291,9 +296,7 @@ pub async fn checkout_products(
     auth: AuthUser,
     Json(mut payload): Json<ProductCheckoutRequest>,
 ) -> AppResult<Response> {
-    payload
-        .validate()
-        .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    payload.validate()?;
 
     check_no_duplicates(&payload.items)?;
 
@@ -346,18 +349,18 @@ pub async fn checkout_products(
         .bind(&scoped_idem_key)
         .fetch_optional(&state.db)
         .await?
-        .ok_or_else(|| AppError::Conflict("Silakan ulangi request".into()))?;
+        .ok_or_else(|| AppError::Conflict("Please retry your checkout request".into()))?;
 
         if existing.payload_hash != payload_hash {
             return Err(AppError::UnprocessableEntity(
-                "Idempotency-Key sudah dipakai untuk payload yang berbeda".into(),
+                "Idempotency-Key was already used with a different request payload".into(),
             ));
         }
 
         match existing.status {
             IdempotencyStatus::Processing => {
                 return Err(AppError::Conflict(
-                    "Checkout masih diproses, silakan tunggu".into(),
+                    "This checkout is still being processed, please wait".into(),
                 ));
             }
             IdempotencyStatus::Completed => {
@@ -370,7 +373,8 @@ pub async fn checkout_products(
             }
             IdempotencyStatus::Failed => {
                 return Err(AppError::Conflict(
-                    "Checkout sebelumnya gagal, silakan gunakan Idempotency-Key baru".into(),
+                    "The previous checkout attempt failed, please retry with a new Idempotency-Key"
+                        .into(),
                 ));
             }
         }
@@ -398,13 +402,18 @@ pub async fn checkout_products(
                 }))
                 .send()
                 .await
-                .map_err(|e| AppError::ServiceUnavailable(format!("Gateway unreachable: {e}")))?;
+                .map_err(|e| {
+                    tracing::warn!(error = %e, order_id = %order_id, "Payment gateway request failed");
+                    AppError::ServiceUnavailable(
+                        "Payment gateway is currently unreachable, please try again shortly".into(),
+                    )
+                })?;
 
             if !resp.status().is_success() {
-                return Err(AppError::ServiceUnavailable(format!(
-                    "Gateway error status: {}",
-                    resp.status()
-                )));
+                tracing::warn!(status = %resp.status(), order_id = %order_id, "Payment gateway returned error status");
+                return Err(AppError::ServiceUnavailable(
+                    "Payment gateway returned an error, please try again shortly".into(),
+                ));
             }
 
             resp.json::<MockChargeResponse>()
@@ -423,7 +432,7 @@ pub async fn checkout_products(
             };
             let (status_code, Json(envelope)) = ApiResponse::created(checkout_response);
             let response_json: Value = serde_json::to_value(&envelope).map_err(|e| {
-                AppError::Internal(format!("Gagal serialize respone: {}", e.to_string()))
+                AppError::Internal(format!("Failed to serialize checkout response: {e}"))
             })?;
 
             let mut tx = state.db.begin().await?;

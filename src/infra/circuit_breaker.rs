@@ -132,13 +132,13 @@ impl CircuitBreaker {
                 resolved: false,
             }),
             CircuitState::Open => Err(AppError::ServiceUnavailable(format!(
-                "Layanan {} sedang tidak tersedia, silakan coba beberapa saat lagi",
+                "The {} service is temporarily unavailable, please try again shortly",
                 self.name
             ))),
             CircuitState::HalfOpen => {
                 if inner.half_open_in_flight {
                     return Err(AppError::ServiceUnavailable(format!(
-                        "Layanan {} sedang dalam pengecekan pemulihan, silakan coba lagi",
+                        "The {} service is currently recovering, please try again shortly",
                         self.name
                     )));
                 }

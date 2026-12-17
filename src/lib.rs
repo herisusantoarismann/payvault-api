@@ -26,7 +26,7 @@ use crate::config::AppState;
         (name = "Users", description = "User account management"),
         (name = "Products", description = "Product catalog & admin management"),
         (name = "Mock Gateway", description = "Simulated external payment gateway"),
-        (name = "Orders", description = "Checkout & manajemen order")
+        (name = "Orders", description = "Checkout & order management")
     )
 )]
 pub struct ApiDoc;

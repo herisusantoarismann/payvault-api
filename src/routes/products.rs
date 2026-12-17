@@ -69,11 +69,11 @@ pub struct UpdateProductPriceRequest {
     tag = "Products",
     params(
         ProductQuery,
-        ("If-None-Match" = Option<String>, Header, description = "ETag dari response sebelumnya untuk cek 304")
+        ("If-None-Match" = Option<String>, Header, description = "Previous ETag header value to check for 304 Not Modified")
     ),
     responses(
         (status = 200, description = "Paginated list of products", body = ApiResponse<ProductListResponse>),
-        (status = 304, description = "Not Modified (ETag cocok)"),
+        (status = 304, description = "Not Modified (ETag matches)"),
         (status = 400, description = "Bad Request", body = ErrorResponse),
         (status = 500, description = "Internal Server Error", body = ErrorResponse)
     )
@@ -154,11 +154,11 @@ pub async fn get_products(
     path = "/api/admin/products/{id}",
     tag = "Products",
     params(
-        ("id" = i32, Path, description = "ID produk yang akan diupdate")
+        ("id" = i32, Path, description = "Product ID to update")
     ),
     request_body = UpdateProductPriceRequest,
     responses(
-        (status = 200, description = "Harga atau stock berhasil diupdate", body = ApiResponse<ProductItem>),
+        (status = 200, description = "Product price or stock updated successfully", body = ApiResponse<ProductItem>),
         (status = 400, description = "Bad Request", body = ErrorResponse),
         (status = 401, description = "Unauthorized", body = ErrorResponse),
         (status = 403, description = "Forbidden", body = ErrorResponse),
@@ -173,12 +173,12 @@ pub async fn update_product_price(
 ) -> AppResult<Json<ApiResponse<ProductItem>>> {
     if payload.price_idr.is_none() && payload.stock.is_none() {
         return Err(AppError::BadRequest(
-            "Minimal isi price_idr atau stock".into(),
+            "Please provide at least price_idr or stock to update".into(),
         ));
     }
     if matches!(payload.price_idr, Some(p) if p < 0) || matches!(payload.stock, Some(s) if s < 0) {
         return Err(AppError::BadRequest(
-            "Format harga atau stok tidak boleh negatif".into(),
+            "Price and stock cannot be negative".into(),
         ));
     }
 
@@ -199,7 +199,7 @@ pub async fn update_product_price(
     .bind(product_id)
     .fetch_optional(&state.db)
     .await?
-    .ok_or_else(|| AppError::NotFound("Product tidak ditemukan".into()))?;
+    .ok_or_else(|| AppError::NotFound("Product not found".into()))?;
 
     invalidate_products(&state.redis).await;
 
