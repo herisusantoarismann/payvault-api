@@ -23,21 +23,25 @@ impl FromRequestParts<AppState> for AuthUser {
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
         let access_token = extract_cookie(&parts.headers, "access_token")
-            .ok_or_else(|| AppError::Unauthorized("Akses token tidak ditemukan".into()))?;
+            .ok_or_else(|| {
+                AppError::Unauthorized("Authentication required: missing access token".into())
+            })?;
 
         let token_data = decode::<Claims>(
             &access_token,
             &DecodingKey::from_secret(state.jwt_access_secret.as_bytes()),
             &Validation::default(),
         )
-        .map_err(|_| AppError::Unauthorized("Token tidak valid".into()))?;
+        .map_err(|_| AppError::Unauthorized("Invalid or expired access token".into()))?;
 
         let mut redis_conn = state.redis.clone();
         let blacklisted: bool = redis_conn
             .exists(format!("blacklist:{}", token_data.claims.jti))
             .await?;
         if blacklisted {
-            return Err(AppError::Unauthorized("Token Sudah dicabut".into()));
+            return Err(AppError::Unauthorized(
+                "This session has been revoked, please log in again".into(),
+            ));
         }
 
         Ok(Self {
@@ -75,8 +79,12 @@ impl FromRequestParts<AppState> for AdminUser {
                 jti: auth.jti,
                 exp: auth.exp,
             }),
-            Some(_) => Err(AppError::Forbidden("Akses ditolak: khusus Admin".into())),
-            None => Err(AppError::Unauthorized("User tidak aktif".into())),
+            Some(_) => Err(AppError::Forbidden(
+                "Access denied: admin privileges required".into(),
+            )),
+            None => Err(AppError::Unauthorized(
+                "Account is inactive or has been deleted".into(),
+            )),
         }
     }
 }

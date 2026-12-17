@@ -28,14 +28,14 @@ fn validate_password(password: &str) -> Result<(), ValidationError> {
     } else {
         let mut err = ValidationError::new("weak_password");
         err.message =
-            Some("Password harus terdiri dari huruf besar, kecil, angka dan simbol".into());
+            Some("Password must include uppercase, lowercase, a number, and a special character".into());
         Err(err)
     }
 }
 
 #[derive(Deserialize, ToSchema, Validate)]
 pub struct UserRegisterRequest {
-    #[validate(email(message = "Format tidak valid"))]
+    #[validate(email(message = "Please enter a valid email address"))]
     #[schema(example = "example@gmail.com")]
     pub email: String,
 
@@ -43,7 +43,7 @@ pub struct UserRegisterRequest {
         length(
             min = 8,
             max = 128,
-            message = "Password harus antara 8 sampai 128 karakter"
+            message = "Password must be between 8 and 128 characters"
         ),
         custom(function = "validate_password")
     )]
@@ -86,9 +86,7 @@ pub async fn register_user(
     State(state): State<AppState>,
     Json(payload): Json<UserRegisterRequest>,
 ) -> AppResult<(StatusCode, Json<ApiResponse<UserRegisterResponse>>)> {
-    payload
-        .validate()
-        .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    payload.validate()?;
 
     let lowercase_email = payload.email.trim().to_lowercase();
 
@@ -118,7 +116,7 @@ pub async fn register_user(
     .await
     .map_err(|e| match e {
         sqlx::Error::Database(db_err) if db_err.code().as_deref() == Some("23505") => {
-            AppError::Conflict("Email sudah terdaftar".to_string())
+            AppError::Conflict("This email is already registered".to_string())
         }
         other => AppError::Database(other),
     })?;
@@ -137,7 +135,7 @@ pub async fn register_user(
     .await
     .map_err(|e| match e {
         sqlx::Error::Database(db_err) if db_err.code().as_deref() == Some("23505") => {
-            AppError::Conflict("User Wallet Sudah ada".to_string())
+            AppError::Conflict("User wallet already exists".to_string())
         }
         other => AppError::Database(other),
     })?;

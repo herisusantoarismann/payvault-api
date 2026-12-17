@@ -23,7 +23,7 @@ use crate::{
 )]
 pub async fn delete_user(
     State(state): State<AppState>,
-    auth: AuthUser,
+    _auth: AuthUser,
 ) -> AppResult<(
     AppendHeaders<[(HeaderName, String); 2]>,
     Json<MessageResponse>,
@@ -33,13 +33,14 @@ pub async fn delete_user(
     let balance: Option<i64> = sqlx::query_scalar(
         "SELECT cached_balance FROM accounts WHERE user_id = $1 AND account_type = 'USER_WALLET' FOR UPDATE",
     )
-    .bind(auth.user_id)
+    .bind(_auth.user_id)
     .fetch_optional(&mut *tx)
     .await?;
 
     if balance.unwrap_or(0) > 0 {
         return Err(AppError::Conflict(
-            "Habiskan atau tarik saldo terlebih dahulu sebelum menghapus akun".into(),
+            "Please withdraw or spend your remaining wallet balance before deleting your account"
+                .into(),
         ));
     };
 
@@ -53,13 +54,13 @@ pub async fn delete_user(
         AND deleted_at IS NULL
     "#,
     )
-    .bind(auth.user_id)
+    .bind(_auth.user_id)
     .execute(&mut *tx)
     .await?;
 
     if result.rows_affected() == 0 {
         return Err(AppError::NotFound(
-            "User tidak ditemukan atau sudah dihapus".into(),
+            "Account not found or already deleted".into(),
         ));
     }
 
@@ -67,10 +68,14 @@ pub async fn delete_user(
 
     let mut redis_conn = state.redis.clone();
     let now = Utc::now().timestamp() as usize;
-    let remaining_ttl = auth.exp.saturating_sub(now);
+    let remaining_ttl = _auth.exp.saturating_sub(now);
     if remaining_ttl > 0 {
         let _: () = redis_conn
-            .set_ex(format!("blacklist:{}", auth.jti), "1", remaining_ttl as u64)
+            .set_ex(
+                format!("blacklist:{}", _auth.jti),
+                "1",
+                remaining_ttl as u64,
+            )
             .await
             .map_err(|e| AppError::Internal(e.to_string()))?;
     }

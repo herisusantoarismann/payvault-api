@@ -19,14 +19,14 @@ use crate::{
 
 #[derive(Deserialize, ToSchema, Validate)]
 pub struct UserLoginRequest {
-    #[validate(email(message = "Format email tidak valid"))]
+    #[validate(email(message = "Please enter a valid email address"))]
     #[schema(example = "example@gmail.com")]
     pub email: String,
 
     #[validate(length(
         min = 8,
         max = 128,
-        message = "Password harus antara 8 sampai 128 karakter"
+        message = "Password must be between 8 and 128 characters"
     ))]
     #[schema(example = "JohnDoe123!")]
     pub password: String,
@@ -74,9 +74,7 @@ pub async fn login_user(
     AppendHeaders<[(axum::http::HeaderName, String); 2]>,
     Json<ApiResponse<UserLoginResponse>>,
 )> {
-    payload
-        .validate()
-        .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    payload.validate()?;
 
     let lowercase_email = payload.email.trim().to_lowercase();
 
@@ -108,16 +106,16 @@ pub async fn login_user(
     .bind(lowercase_email)
     .fetch_optional(&state.db)
     .await?
-    .ok_or_else(|| AppError::Unauthorized("Email atau password salah".into()))?;
+    .ok_or_else(|| AppError::Unauthorized("Invalid email or password".into()))?;
 
     let password_hash = user.password_hash;
     let password_input = payload.password;
     tokio::task::spawn_blocking(move || {
         let parsed_hash = PasswordHash::new(&password_hash)
-            .map_err(|_| AppError::Internal("Format password rusak".into()))?;
+            .map_err(|_| AppError::Internal("Corrupted password hash format".into()))?;
         Argon2::default()
             .verify_password(password_input.as_bytes(), &parsed_hash)
-            .map_err(|_| AppError::Unauthorized("Email atau password salah".into()))
+            .map_err(|_| AppError::Unauthorized("Invalid email or password".into()))
     })
     .await
     .map_err(|e| AppError::Internal(format!("Verify task failed: {e}")))??;

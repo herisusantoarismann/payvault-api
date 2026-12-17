@@ -28,14 +28,16 @@ pub async fn refresh_token(
     Json<MessageResponse>,
 )> {
     let refresh_token = extract_cookie(&headers, "refresh_token")
-        .ok_or_else(|| AppError::Unauthorized("Refresh token tidak ditemukan".into()))?;
+        .ok_or_else(|| {
+            AppError::Unauthorized("Refresh token is missing, please log in again".into())
+        })?;
 
     let token_data = decode::<RefreshClaims>(
         &refresh_token,
         &DecodingKey::from_secret(state.jwt_refresh_secret.as_bytes()),
         &Validation::default(),
     )
-    .map_err(|_| AppError::Unauthorized("Refresh token tidak valid atau expired".into()))?;
+    .map_err(|_| AppError::Unauthorized("Invalid or expired refresh token".into()))?;
 
     let redis_key = format!("refresh_family:{}", token_data.claims.family_id);
     let mut redis_conn = state.redis.clone();
@@ -45,10 +47,12 @@ pub async fn refresh_token(
         Some(jti) if jti == token_data.claims.jti.to_string() => {}
         Some(_) => {
             let _: () = redis_conn.del(&redis_key).await.unwrap_or(());
-            return Err(AppError::Unauthorized("Refresh token tidak valid".into()));
+            return Err(AppError::Unauthorized("Invalid refresh token".into()));
         }
         None => {
-            return Err(AppError::Unauthorized("Sesi tidak ditemukan".into()));
+            return Err(AppError::Unauthorized(
+                "Session not found or expired, please log in again".into(),
+            ));
         }
     }
 
@@ -59,7 +63,9 @@ pub async fn refresh_token(
 
     if user_active.is_none() {
         let _: () = redis_conn.del(&redis_key).await.unwrap_or(());
-        return Err(AppError::Unauthorized("User tidak aktif".into()));
+        return Err(AppError::Unauthorized(
+            "Account is inactive or has been deleted".into(),
+        ));
     }
 
     let now = Utc::now().timestamp() as usize;
