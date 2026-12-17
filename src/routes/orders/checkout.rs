@@ -7,6 +7,8 @@ use crate::{
     routes::mock_gateway::MockChargeResponse,
 };
 
+use super::OrderStatus;
+
 use axum::{
     extract::{FromRequestParts, State},
     http::{request::Parts, HeaderMap, StatusCode},
@@ -21,18 +23,6 @@ use std::collections::HashSet;
 use utoipa::ToSchema;
 use uuid::Uuid;
 use validator::Validate;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema, sqlx::Type)]
-#[sqlx(type_name = "text", rename_all = "SCREAMING_SNAKE_CASE")]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum OrderStatus {
-    CreatingPayment,
-    WaitingPayment,
-    Paid,
-    Failed,
-    Cancelled,
-    Expired,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema, sqlx::Type)]
 #[sqlx(type_name = "text", rename_all = "SCREAMING_SNAKE_CASE")]
