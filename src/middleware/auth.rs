@@ -35,9 +35,23 @@ impl FromRequestParts<AppState> for AuthUser {
         .map_err(|_| AppError::Unauthorized("Invalid or expired access token".into()))?;
 
         let mut redis_conn = state.redis.clone();
-        let blacklisted: bool = redis_conn
-            .exists(format!("blacklist:{}", token_data.claims.jti))
-            .await?;
+        let blacklist_key = format!("blacklist:{}", token_data.claims.jti);
+        let blacklisted = match tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            redis_conn.exists::<_, bool>(&blacklist_key),
+        )
+        .await
+        {
+            Ok(Ok(exists)) => exists,
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "Redis blacklist check failed (fail-open)");
+                false
+            }
+            Err(_) => {
+                tracing::warn!("Redis blacklist check timed out (fail-open)");
+                false
+            }
+        };
         if blacklisted {
             return Err(AppError::Unauthorized(
                 "This session has been revoked, please log in again".into(),

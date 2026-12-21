@@ -20,6 +20,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::{FromRow, PgPool};
 use std::collections::HashSet;
+use std::time::Duration;
 use utoipa::ToSchema;
 use uuid::Uuid;
 use validator::Validate;
@@ -171,16 +172,28 @@ async fn mark_idempotency_failed(state: &AppState, scoped_idem_key: &str) {
     }
 
     let mut redis_conn = state.redis.clone();
-    let del_res: redis::RedisResult<()> = redis::cmd("DEL")
-        .arg(format!("idem:{scoped_idem_key}"))
-        .query_async(&mut redis_conn)
-        .await;
-    if let Err(err) = del_res {
-        tracing::warn!(
-            error = %err,
-            key = %scoped_idem_key,
-            "Gagal menghapus idempotency lock di Redis"
-        );
+    let del_res = tokio::time::timeout(
+        Duration::from_millis(250),
+        redis::cmd("DEL")
+            .arg(format!("idem:{scoped_idem_key}"))
+            .query_async::<()>(&mut redis_conn),
+    )
+    .await;
+    match del_res {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            tracing::warn!(
+                error = %err,
+                key = %scoped_idem_key,
+                "Failed to delete idempotency lock from Redis"
+            );
+        }
+        Err(_) => {
+            tracing::warn!(
+                key = %scoped_idem_key,
+                "Timed out deleting idempotency lock from Redis"
+            );
+        }
     }
 }
 
@@ -297,21 +310,33 @@ pub async fn checkout_products(
     let scoped_idem_key = format!("checkout:{}:{}", auth.user_id, idem_key);
 
     let mut redis_conn = state.redis.clone();
-    let lock_result: redis::RedisResult<Option<String>> = redis::cmd("SET")
-        .arg(format!("idem:{scoped_idem_key}"))
-        .arg("PROCESSING")
-        .arg("NX")
-        .arg("EX")
-        .arg(30)
-        .query_async(&mut redis_conn)
-        .await;
+    let lock_result = tokio::time::timeout(
+        Duration::from_millis(250),
+        redis::cmd("SET")
+            .arg(format!("idem:{scoped_idem_key}"))
+            .arg("PROCESSING")
+            .arg("NX")
+            .arg("EX")
+            .arg(30)
+            .query_async::<Option<String>>(&mut redis_conn),
+    )
+    .await;
 
-    if let Err(err) = lock_result {
-        tracing::warn!(
-            error = %err,
-            key = %scoped_idem_key,
-            "Redis tidak tersedia saat SET idempotency lock, lanjut ke Postgres"
-        );
+    match lock_result {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => {
+            tracing::warn!(
+                error = %err,
+                key = %scoped_idem_key,
+                "Redis unavailable during SET idempotency lock, continuing with Postgres"
+            );
+        }
+        Err(_) => {
+            tracing::warn!(
+                key = %scoped_idem_key,
+                "Redis timed out during SET idempotency lock, continuing with Postgres"
+            );
+        }
     }
 
     let inserted: Option<String> = sqlx::query_scalar(

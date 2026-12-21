@@ -14,6 +14,9 @@ use crate::error::{AppError, AppResult};
 /// Redis Pub/Sub channel for broadcasting L1 cache invalidation across instances.
 pub const PRODUCTS_INVALIDATION_CHANNEL: &str = "cache:invalidate:products";
 
+/// Short timeout so unreachable Redis fails open quickly instead of blocking requests.
+const REDIS_TIMEOUT: Duration = Duration::from_millis(250);
+
 /// L1 in-memory LRU cache (TTL 3 seconds) shared across all requests in this process.
 ///
 /// Using `moka::future::Cache::try_get_with` automatically provides singleflight
@@ -47,12 +50,17 @@ where
         .try_get_with(key_owned.clone(), async move {
             let mut conn = redis_conn;
 
-            // 1. Try L2 (Redis) — fail-open if Redis is down
-            match conn.get::<_, Option<String>>(&key_owned).await {
-                Ok(Some(cached)) => return Ok::<String, AppError>(cached),
-                Ok(None) => {}
-                Err(err) => {
+            // 1. Try L2 (Redis) — fail-open if Redis is down or slow
+            match tokio::time::timeout(REDIS_TIMEOUT, conn.get::<_, Option<String>>(&key_owned))
+                .await
+            {
+                Ok(Ok(Some(cached))) => return Ok::<String, AppError>(cached),
+                Ok(Ok(None)) => {}
+                Ok(Err(err)) => {
                     tracing::warn!(cache_key = %key_owned, error = %err, "Redis L2 GET failed, falling back to DB");
+                }
+                Err(_) => {
+                    tracing::warn!(cache_key = %key_owned, "Redis L2 GET timed out, falling back to DB");
                 }
             }
 
@@ -61,12 +69,20 @@ where
             let serialized =
                 serde_json::to_string(&data).map_err(|e| AppError::Internal(e.to_string()))?;
 
-            // 3. Populate L2 (Redis) — fail-open if Redis is down
-            if let Err(err) = conn
-                .set_ex::<_, _, ()>(&key_owned, &serialized, l2_ttl_secs)
-                .await
+            // 3. Populate L2 (Redis) — fail-open if Redis is down or slow
+            match tokio::time::timeout(
+                REDIS_TIMEOUT,
+                conn.set_ex::<_, _, ()>(&key_owned, &serialized, l2_ttl_secs),
+            )
+            .await
             {
-                tracing::warn!(cache_key = %key_owned, error = %err, "Redis L2 SET failed (fail-open)");
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    tracing::warn!(cache_key = %key_owned, error = %err, "Redis L2 SET failed (fail-open)");
+                }
+                Err(_) => {
+                    tracing::warn!(cache_key = %key_owned, "Redis L2 SET timed out (fail-open)");
+                }
             }
 
             Ok(serialized)
@@ -104,21 +120,33 @@ pub async fn invalidate_products(redis: &ConnectionManager) {
 
     // Non-blocking SCAN for cached product keys (e.g. products:all, products:q:...) in Redis
     let mut cursor: u64 = 0;
+    let mut redis_available = true;
     loop {
-        let scan_res: Result<(u64, Vec<String>), _> = redis::cmd("SCAN")
-            .arg(cursor)
-            .arg("MATCH")
-            .arg("products:*")
-            .arg("COUNT")
-            .arg(100)
-            .query_async(&mut conn)
-            .await;
+        let scan_res = tokio::time::timeout(
+            REDIS_TIMEOUT,
+            redis::cmd("SCAN")
+                .arg(cursor)
+                .arg("MATCH")
+                .arg("products:*")
+                .arg("COUNT")
+                .arg(100)
+                .query_async::<(u64, Vec<String>)>(&mut conn),
+        )
+        .await;
 
         match scan_res {
-            Ok((next_cursor, keys)) => {
+            Ok(Ok((next_cursor, keys))) => {
                 if !keys.is_empty() {
-                    if let Err(err) = conn.del::<_, ()>(keys).await {
-                        tracing::warn!(error = %err, "Failed to delete product keys from Redis");
+                    match tokio::time::timeout(REDIS_TIMEOUT, conn.del::<_, ()>(keys)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            tracing::warn!(error = %err, "Failed to delete product keys from Redis");
+                        }
+                        Err(_) => {
+                            tracing::warn!("Timed out deleting product keys from Redis");
+                            redis_available = false;
+                            break;
+                        }
                     }
                 }
                 cursor = next_cursor;
@@ -126,18 +154,36 @@ pub async fn invalidate_products(redis: &ConnectionManager) {
                     break;
                 }
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 tracing::warn!(error = %err, "Failed to scan product keys in Redis");
+                redis_available = false;
+                break;
+            }
+            Err(_) => {
+                tracing::warn!("Timed out scanning product keys in Redis");
+                redis_available = false;
                 break;
             }
         }
     }
 
-    if let Err(err) = conn
-        .publish::<_, _, ()>(PRODUCTS_INVALIDATION_CHANNEL, "invalidate")
-        .await
+    if !redis_available {
+        return;
+    }
+
+    match tokio::time::timeout(
+        REDIS_TIMEOUT,
+        conn.publish::<_, _, ()>(PRODUCTS_INVALIDATION_CHANNEL, "invalidate"),
+    )
+    .await
     {
-        tracing::warn!(error = %err, "Failed to publish product cache invalidation");
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "Failed to publish product cache invalidation");
+        }
+        Err(_) => {
+            tracing::warn!("Timed out publishing product cache invalidation");
+        }
     }
 }
 
