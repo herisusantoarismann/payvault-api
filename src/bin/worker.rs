@@ -1,3 +1,333 @@
-fn main() {
-    println!("Worker placeholder — will be implemented in Phase 3.");
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+
+use payvault_api::{
+    config::AppState,
+    infra::cache::invalidate_products,
+    routes::{orders::OrderStatus, webhooks::order_event_channel},
+};
+use redis::AsyncCommands;
+use serde_json::Value;
+use sqlx::FromRow;
+use tracing_subscriber::EnvFilter;
+use uuid::Uuid;
+
+const MAX_OUTBOX_ATTEMPTS: i32 = 5;
+const OUTBOX_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const CRON_INTERVAL: Duration = Duration::from_secs(60);
+
+#[derive(FromRow)]
+struct OutboxEventRow {
+    id: Uuid,
+    event_type: String,
+    payload: Value,
+    queue_tier: String,
+    attempts: i32,
+}
+
+#[derive(FromRow)]
+struct StaleOrderRow {
+    id: Uuid,
+    status: OrderStatus,
+}
+
+#[derive(FromRow)]
+struct StaleOrderItemRow {
+    product_id: i32,
+    qty: i32,
+}
+
+fn compute_backoff_secs(attempts: i32, jitter_seed: u64) -> f64 {
+    let exp = attempts.clamp(1, 6) as u32;
+    let base = 2u64.pow(exp);
+    let jitter = jitter_seed % 4;
+    (base + jitter) as f64
+}
+
+async fn process_outbox_batch(state: &AppState) -> Result<usize, sqlx::Error> {
+    let mut tx = state.db.begin().await?;
+
+    let events = sqlx::query_as::<_, OutboxEventRow>(
+        r#"
+            SELECT id, event_type, payload, queue_tier, attempts
+            FROM outbox_events
+            WHERE status = 'PENDING' AND next_retry_at <= NOW()
+            ORDER BY CASE WHEN queue_tier = 'critical' THEN 0 ELSE 1 END ASC, created_at ASC
+            LIMIT 10
+            FOR UPDATE SKIP LOCKED
+        "#,
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let count = events.len();
+    for event in events {
+        let should_fail = event
+            .payload
+            .get("simulate_fail")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        if should_fail {
+            let next_attempts = event.attempts + 1;
+            if next_attempts >= MAX_OUTBOX_ATTEMPTS {
+                sqlx::query(
+                    r#"
+                        UPDATE outbox_events
+                        SET status = 'DEAD', attempts = $1
+                        WHERE id = $2
+                    "#,
+                )
+                .bind(next_attempts)
+                .bind(event.id)
+                .execute(&mut *tx)
+                .await?;
+                tracing::error!(
+                    event_id = %event.id,
+                    event_type = %event.event_type,
+                    queue_tier = %event.queue_tier,
+                    attempts = next_attempts,
+                    "Outbox event moved to DEAD (DLQ)"
+                );
+            } else {
+                let jitter_seed = Uuid::new_v4().as_u128() as u64;
+                let backoff_secs = compute_backoff_secs(next_attempts, jitter_seed);
+                sqlx::query(
+                    r#"
+                        UPDATE outbox_events
+                        SET attempts = $1,
+                            next_retry_at = NOW() + make_interval(secs => $2)
+                        WHERE id = $3
+                    "#,
+                )
+                .bind(next_attempts)
+                .bind(backoff_secs)
+                .bind(event.id)
+                .execute(&mut *tx)
+                .await?;
+                tracing::warn!(
+                    event_id = %event.id,
+                    event_type = %event.event_type,
+                    attempts = next_attempts,
+                    backoff_secs,
+                    "Outbox event failed, scheduled retry"
+                );
+            }
+            continue;
+        }
+
+        tracing::info!(
+            event_id = %event.id,
+            event_type = %event.event_type,
+            queue_tier = %event.queue_tier,
+            "Outbox event processed"
+        );
+        sqlx::query(
+            r#"
+                UPDATE outbox_events
+                SET status = 'SENT', attempts = attempts + 1
+                WHERE id = $1
+            "#,
+        )
+        .bind(event.id)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
+    Ok(count)
+}
+
+async fn reconcile_stale_orders(state: &AppState) -> Result<usize, sqlx::Error> {
+    let mut tx = state.db.begin().await?;
+
+    let stale_orders = sqlx::query_as::<_, StaleOrderRow>(
+        r#"
+            SELECT id, status
+            FROM orders
+            WHERE status IN ('WAITING_PAYMENT', 'CREATING_PAYMENT')
+              AND created_at < NOW() - INTERVAL '10 minutes'
+            ORDER BY created_at ASC
+            LIMIT 20
+            FOR UPDATE SKIP LOCKED
+        "#,
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let mut updated_events = Vec::with_capacity(stale_orders.len());
+
+    for order in stale_orders {
+        let (status_str, status_enum) = match order.status {
+            OrderStatus::WaitingPayment => ("EXPIRED", OrderStatus::Expired),
+            _ => ("FAILED", OrderStatus::Failed),
+        };
+
+        let items = sqlx::query_as::<_, StaleOrderItemRow>(
+            r#"
+                SELECT product_id, qty
+                FROM order_items
+                WHERE order_id = $1
+                ORDER BY product_id ASC
+            "#,
+        )
+        .bind(order.id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            r#"
+                UPDATE orders
+                SET status = $1, version = version + 1, updated_at = NOW()
+                WHERE id = $2
+            "#,
+        )
+        .bind(status_str)
+        .bind(order.id)
+        .execute(&mut *tx)
+        .await?;
+
+        for item in items {
+            sqlx::query(
+                r#"
+                    UPDATE products
+                    SET stock = stock + $1, version = version + 1, updated_at = NOW()
+                    WHERE id = $2
+                "#,
+            )
+            .bind(item.qty)
+            .bind(item.product_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        updated_events.push((order.id, status_enum));
+    }
+
+    tx.commit().await?;
+
+    if !updated_events.is_empty() {
+        invalidate_products(&state.redis).await;
+        for (order_id, status) in &updated_events {
+            if let Ok(payload) = serde_json::to_string(&serde_json::json!({
+                "order_id": order_id,
+                "status": status,
+            })) {
+                let mut redis_conn = state.redis.clone();
+                let channel = order_event_channel(*order_id);
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(250),
+                    redis_conn.publish::<_, _, ()>(&channel, &payload),
+                )
+                .await;
+            }
+        }
+        tracing::info!(
+            count = updated_events.len(),
+            "Reconciled stale orders and restored stock"
+        );
+    }
+
+    Ok(updated_events.len())
+}
+
+async fn audit_ledger(state: &AppState) -> Result<(), sqlx::Error> {
+    let total_sum: i64 =
+        sqlx::query_scalar("SELECT COALESCE(SUM(amount), 0)::BIGINT FROM ledger_entries")
+            .fetch_one(&state.db)
+            .await?;
+
+    let unbalanced_tx: i64 = sqlx::query_scalar(
+        r#"
+            SELECT COUNT(*)::BIGINT
+            FROM (
+                SELECT transaction_id
+                FROM ledger_entries
+                GROUP BY transaction_id
+                HAVING SUM(amount) <> 0
+            ) t
+        "#,
+    )
+    .fetch_one(&state.db)
+    .await?;
+
+    if total_sum != 0 || unbalanced_tx != 0 {
+        tracing::error!(
+            total_sum,
+            unbalanced_tx,
+            "Ledger audit FAILED: imbalance detected"
+        );
+    } else {
+        tracing::info!(total_sum, unbalanced_tx, "Ledger audit OK");
+    }
+
+    Ok(())
+}
+
+async fn shutdown_signal(flag: Arc<AtomicBool>) {
+    if let Err(err) = tokio::signal::ctrl_c().await {
+        tracing::error!("Failed to install Ctrl+C handler: {err}");
+        return;
+    }
+    flag.store(true, Ordering::SeqCst);
+    tracing::info!("Worker shutdown signal received, exiting...");
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    dotenvy::dotenv().ok();
+
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    let state = AppState::from_env().await?;
+    let shutdown_flag = state.is_shutting_down.clone();
+    tokio::spawn(shutdown_signal(shutdown_flag.clone()));
+
+    tracing::info!("PayVault worker started");
+
+    let mut outbox_tick = tokio::time::interval(OUTBOX_POLL_INTERVAL);
+    let mut cron_tick = tokio::time::interval(CRON_INTERVAL);
+
+    while !shutdown_flag.load(Ordering::SeqCst) {
+        tokio::select! {
+            _ = outbox_tick.tick() => {
+                if let Err(err) = process_outbox_batch(&state).await {
+                    tracing::error!(error = %err, "Outbox poller error");
+                }
+            }
+            _ = cron_tick.tick() => {
+                if let Err(err) = reconcile_stale_orders(&state).await {
+                    tracing::error!(error = %err, "Order reconciliation error");
+                }
+                if let Err(err) = audit_ledger(&state).await {
+                    tracing::error!(error = %err, "Ledger audit error");
+                }
+            }
+        }
+    }
+
+    tracing::info!("PayVault worker stopped");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_grows_exponentially_and_caps() {
+        assert_eq!(compute_backoff_secs(1, 0), 2.0);
+        assert_eq!(compute_backoff_secs(2, 1), 5.0);
+        assert_eq!(compute_backoff_secs(3, 3), 11.0);
+        assert_eq!(compute_backoff_secs(10, 0), 64.0);
+    }
 }
