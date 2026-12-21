@@ -17,8 +17,8 @@ use crate::config::AppState;
 /// OpenAPI specification generated from Axum route handlers and schemas.
 #[derive(OpenApi)]
 #[openapi(
-    paths(routes::health::healthz, routes::health::readyz, routes::auth::register_user, routes::auth::login_user, routes::auth::refresh_token, routes::auth::logout_user, routes::users::delete_user, routes::products::get_products, routes::products::update_product_price, routes::mock_gateway::mock_charge, routes::orders::checkout_products, routes::orders::list_orders, routes::orders::cancel_order, routes::wallet::wallet),
-    components(schemas(routes::health::HealthResponse, routes::health::ReadyResponse, routes::auth::UserRegisterRequest, routes::auth::UserRegisterResponse, routes::auth::AccountResponse, routes::auth::UserLoginRequest, routes::products::ProductItem, routes::products::ProductListResponse, routes::products::UpdateProductPriceRequest, routes::mock_gateway::MockChargeRequest, routes::mock_gateway::MockChargeResponse, routes::orders::OrderStatus, routes::orders::ProductCheckoutItem, routes::orders::ProductCheckoutRequest, routes::orders::ProductCheckoutItemResponse, routes::orders::ProductCheckoutResponse, routes::orders::OrderItemDetail, routes::orders::OrderListItem, routes::orders::OrderListResponse, routes::orders::CancelOrderResponse, routes::wallet::LedgerEntryItem, routes::wallet::WalletResponse)),
+    paths(routes::health::healthz, routes::health::readyz, routes::auth::register_user, routes::auth::login_user, routes::auth::refresh_token, routes::auth::logout_user, routes::users::delete_user, routes::products::get_products, routes::products::update_product_price, routes::mock_gateway::mock_charge, routes::orders::checkout_products, routes::orders::list_orders, routes::orders::cancel_order, routes::wallet::wallet, routes::wallet::transfer),
+    components(schemas(routes::health::HealthResponse, routes::health::ReadyResponse, routes::auth::UserRegisterRequest, routes::auth::UserRegisterResponse, routes::auth::AccountResponse, routes::auth::UserLoginRequest, routes::products::ProductItem, routes::products::ProductListResponse, routes::products::UpdateProductPriceRequest, routes::mock_gateway::MockChargeRequest, routes::mock_gateway::MockChargeResponse, routes::orders::OrderStatus, routes::orders::ProductCheckoutItem, routes::orders::ProductCheckoutRequest, routes::orders::ProductCheckoutItemResponse, routes::orders::ProductCheckoutResponse, routes::orders::OrderItemDetail, routes::orders::OrderListItem, routes::orders::OrderListResponse, routes::orders::CancelOrderResponse, routes::wallet::LedgerEntryItem, routes::wallet::WalletResponse, routes::wallet::TransferRequest, routes::wallet::TransferResponse)),
     tags(
         (name = "Health", description = "Liveness probes"),
         (name = "Ready", description = "Readiness probes"),
@@ -58,6 +58,7 @@ pub fn build_app(state: AppState) -> Router {
         )
         // wallet
         .route("/api/wallet", get(routes::wallet::wallet))
+        .route("/api/wallet/transfer", post(routes::wallet::transfer))
         // mock external gateway
         .route(
             "/mock/gateway/charge",

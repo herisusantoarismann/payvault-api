@@ -93,11 +93,11 @@ pub struct ProductCheckoutResponse {
 }
 
 #[derive(FromRow)]
-struct IdempotencyRow {
-    payload_hash: String,
-    status: IdempotencyStatus,
-    response_code: Option<i32>,
-    response_body: Option<Value>,
+pub(crate) struct IdempotencyRow {
+    pub(crate) payload_hash: String,
+    pub(crate) status: IdempotencyStatus,
+    pub(crate) response_code: Option<i32>,
+    pub(crate) response_body: Option<Value>,
 }
 
 #[derive(FromRow)]
@@ -152,7 +152,7 @@ impl<S: Send + Sync> FromRequestParts<S> for IdempotencyKey {
     }
 }
 
-async fn mark_idempotency_failed(state: &AppState, scoped_idem_key: &str) {
+pub(crate) async fn mark_idempotency_failed(state: &AppState, scoped_idem_key: &str) {
     if let Err(err) = sqlx::query(
         r#"
             UPDATE idempotency_keys
