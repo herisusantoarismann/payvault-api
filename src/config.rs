@@ -10,9 +10,11 @@ use crate::infra::circuit_breaker::CircuitBreaker;
 pub struct AppState {
     pub db: PgPool,
     pub redis: ConnectionManager,
+    pub redis_url: String,
     pub is_shutting_down: Arc<AtomicBool>,
     pub jwt_access_secret: String,
     pub jwt_refresh_secret: String,
+    pub webhook_hmac_secret: String,
     pub http: reqwest::Client,
     pub payment_gateway_url: String,
     pub gateway_cb: CircuitBreaker,
@@ -27,6 +29,7 @@ impl AppState {
             .parse::<u32>()?;
         let jwt_access_secret = std::env::var("JWT_ACCESS_SECRET")?;
         let jwt_refresh_secret = std::env::var("JWT_REFRESH_SECRET")?;
+        let webhook_hmac_secret = std::env::var("WEBHOOK_HMAC_SECRET")?;
         let app_host = std::env::var("APP_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
         let app_port = std::env::var("APP_PORT").unwrap_or_else(|_| "8080".to_string());
         let payment_gateway_url = std::env::var("PAYMENT_GATEWAY_URL")
@@ -37,7 +40,7 @@ impl AppState {
             .connect(&database_url)
             .await?;
 
-        let client = redis::Client::open(redis_url)?;
+        let client = redis::Client::open(redis_url.as_str())?;
         let redis = ConnectionManager::new(client).await?;
 
         let http = reqwest::Client::builder()
@@ -49,9 +52,11 @@ impl AppState {
         Ok(Self {
             db,
             redis,
+            redis_url,
             is_shutting_down: Arc::new(AtomicBool::new(false)),
             jwt_access_secret,
             jwt_refresh_secret,
+            webhook_hmac_secret,
             http,
             payment_gateway_url,
             gateway_cb,
