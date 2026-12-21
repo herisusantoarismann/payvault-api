@@ -17,8 +17,8 @@ use crate::config::AppState;
 /// OpenAPI specification generated from Axum route handlers and schemas.
 #[derive(OpenApi)]
 #[openapi(
-    paths(routes::health::healthz, routes::health::readyz, routes::auth::register_user, routes::auth::login_user, routes::auth::refresh_token, routes::auth::logout_user, routes::users::delete_user, routes::products::get_products, routes::products::update_product_price, routes::mock_gateway::mock_charge, routes::orders::checkout_products, routes::orders::list_orders),
-    components(schemas(routes::health::HealthResponse, routes::health::ReadyResponse, routes::auth::UserRegisterRequest, routes::auth::UserRegisterResponse, routes::auth::AccountResponse, routes::auth::UserLoginRequest, routes::products::ProductItem, routes::products::ProductListResponse, routes::products::UpdateProductPriceRequest, routes::mock_gateway::MockChargeRequest, routes::mock_gateway::MockChargeResponse, routes::orders::OrderStatus, routes::orders::ProductCheckoutItem, routes::orders::ProductCheckoutRequest, routes::orders::ProductCheckoutItemResponse, routes::orders::ProductCheckoutResponse, routes::orders::OrderItemDetail, routes::orders::OrderListItem, routes::orders::OrderListResponse)),
+    paths(routes::health::healthz, routes::health::readyz, routes::auth::register_user, routes::auth::login_user, routes::auth::refresh_token, routes::auth::logout_user, routes::users::delete_user, routes::products::get_products, routes::products::update_product_price, routes::mock_gateway::mock_charge, routes::orders::checkout_products, routes::orders::list_orders, routes::orders::cancel_order),
+    components(schemas(routes::health::HealthResponse, routes::health::ReadyResponse, routes::auth::UserRegisterRequest, routes::auth::UserRegisterResponse, routes::auth::AccountResponse, routes::auth::UserLoginRequest, routes::products::ProductItem, routes::products::ProductListResponse, routes::products::UpdateProductPriceRequest, routes::mock_gateway::MockChargeRequest, routes::mock_gateway::MockChargeResponse, routes::orders::OrderStatus, routes::orders::ProductCheckoutItem, routes::orders::ProductCheckoutRequest, routes::orders::ProductCheckoutItemResponse, routes::orders::ProductCheckoutResponse, routes::orders::OrderItemDetail, routes::orders::OrderListItem, routes::orders::OrderListResponse, routes::orders::CancelOrderResponse)),
     tags(
         (name = "Health", description = "Liveness probes"),
         (name = "Ready", description = "Readiness probes"),
@@ -51,6 +51,10 @@ pub fn build_app(state: AppState) -> Router {
         // orders
         .route("/api/checkout", post(routes::orders::checkout_products))
         .route("/api/orders", get(routes::orders::list_orders))
+        .route(
+            "/api/orders/{id}/cancel",
+            post(routes::orders::cancel_order),
+        )
         // mock external gateway
         .route(
             "/mock/gateway/charge",
