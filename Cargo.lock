@@ -1538,6 +1538,7 @@ dependencies = [
  "axum",
  "chrono",
  "dotenvy",
+ "futures-util",
  "hex",
  "hmac",
  "jsonwebtoken",

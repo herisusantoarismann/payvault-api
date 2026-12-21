@@ -28,6 +28,7 @@ jsonwebtoken = "9"                                   # Access/Refresh JWT
 sha2 = "0.10"                                        # Payload hash SHA-256
 hmac = "0.12"                                        # Webhook HMAC-SHA256
 hex = "0.4"
+futures-util = "0.3"
 subtle = "2.6"                                       # Constant-time comparison (anti timing attack)
 reqwest = { version = "0.12", features = ["json"] }  # Call API eksternal + timeout
 tracing = "0.1"

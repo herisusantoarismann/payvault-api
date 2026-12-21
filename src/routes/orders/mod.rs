@@ -1,10 +1,12 @@
 pub mod cancel;
 pub mod checkout;
 pub mod list;
+pub mod stream;
 
 pub use cancel::*;
 pub use checkout::*;
 pub use list::*;
+pub use stream::*;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
