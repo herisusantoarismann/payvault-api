@@ -63,8 +63,8 @@ export default function (data) {
     const res = http.post(
       `${BASE_URL}/api/checkout`,
       JSON.stringify({
-        items: [{ productId: PRODUCT_ID, qty: 1 }],
-        expectedTotal: PRODUCT_PRICE,
+        items: [{ product_id: PRODUCT_ID, qty: 1 }],
+        expected_total: PRODUCT_PRICE,
       }),
       {
         headers: {

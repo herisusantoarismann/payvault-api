@@ -1,10 +1,4 @@
-use std::{
-    collections::HashSet,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-};
+use std::collections::HashSet;
 
 use axum::{
     extract::State,
@@ -38,7 +32,6 @@ use crate::{
 use super::{restore_order_stock, OrderStatus};
 
 #[derive(Deserialize, Serialize, ToSchema, Validate)]
-#[serde(rename_all = "camelCase")]
 pub struct ProductCheckoutItem {
     #[schema(example = 17)]
     pub product_id: i32,
@@ -53,7 +46,6 @@ pub struct ProductCheckoutItem {
 }
 
 #[derive(Deserialize, Serialize, ToSchema, Validate)]
-#[serde(rename_all = "camelCase")]
 pub struct ProductCheckoutRequest {
     #[validate(
         length(min = 1, message = "Order must contain at least 1 item"),
@@ -206,6 +198,179 @@ async fn create_order_tx1(
     Ok((order_id, total_amount, checkout_items))
 }
 
+enum GatewayOutcome {
+    Accepted(MockChargeResponse),
+    DefiniteReject(AppError),
+    Ambiguous(AppError),
+}
+
+async fn charge_gateway(state: &AppState, order_id: Uuid, total_amount: i64) -> GatewayOutcome {
+    let http_client = state.http.clone();
+    let gw_url = state.payment_gateway_url.clone();
+
+    let result = state
+        .gateway_cb
+        .call_classified(
+            || async move {
+                let resp = match http_client
+                    .post(&gw_url)
+                    .json(&serde_json::json!({
+                        "order_id": order_id,
+                        "amount": total_amount,
+                    }))
+                    .send()
+                    .await
+                {
+                    Ok(resp) => resp,
+                    Err(e) => {
+                        tracing::warn!(error = %e, order_id = %order_id, is_timeout = e.is_timeout(), "Payment gateway request failed");
+                        let err = AppError::ServiceUnavailable(
+                            "Payment gateway is currently unreachable, please try again shortly"
+                                .into(),
+                        );
+                        return if e.is_connect() {
+                            GatewayOutcome::DefiniteReject(err)
+                        } else {
+                            GatewayOutcome::Ambiguous(err)
+                        };
+                    }
+                };
+
+                if resp.status().is_client_error() {
+                    tracing::warn!(status = %resp.status(), order_id = %order_id, "Payment gateway rejected checkout request (4xx)");
+                    return GatewayOutcome::DefiniteReject(AppError::BadRequest(
+                        "Payment gateway rejected the checkout request".into(),
+                    ));
+                }
+
+                if !resp.status().is_success() {
+                    tracing::warn!(status = %resp.status(), order_id = %order_id, "Payment gateway returned error status");
+                    return GatewayOutcome::Ambiguous(AppError::ServiceUnavailable(
+                        "Payment gateway returned an error, please try again shortly".into(),
+                    ));
+                }
+
+                match resp.json::<MockChargeResponse>().await {
+                    Ok(body) => GatewayOutcome::Accepted(body),
+                    Err(e) => GatewayOutcome::Ambiguous(AppError::Internal(format!(
+                        "Invalid gateway response: {e}"
+                    ))),
+                }
+            },
+            |outcome| match outcome {
+                GatewayOutcome::Accepted(_) => false,
+                GatewayOutcome::DefiniteReject(err) | GatewayOutcome::Ambiguous(err) => {
+                    matches!(err, AppError::ServiceUnavailable(_) | AppError::Internal(_))
+                }
+            },
+        )
+        .await;
+
+    match result {
+        Ok(outcome) => outcome,
+        Err(open_err) => GatewayOutcome::DefiniteReject(open_err),
+    }
+}
+
+async fn finalize_success(
+    state: &AppState,
+    order_id: Uuid,
+    scoped_idem_key: &str,
+    total_amount: i64,
+    checkout_items: Vec<ProductCheckoutItemResponse>,
+    gw: MockChargeResponse,
+) -> AppResult<Response> {
+    let mut tx = state.db.begin().await?;
+
+    let updated_status: Option<OrderStatus> = sqlx::query_scalar(
+        r#"
+            UPDATE orders
+            SET status = $1, payment_url = $2, version = version + 1, updated_at = NOW()
+            WHERE id = $3 AND status = $4
+            RETURNING status
+        "#,
+    )
+    .bind(OrderStatus::WaitingPayment)
+    .bind(&gw.payment_url)
+    .bind(order_id)
+    .bind(OrderStatus::CreatingPayment)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let final_status = match updated_status {
+        Some(status) => status,
+        None => {
+            sqlx::query_scalar("SELECT status FROM orders WHERE id = $1")
+                .bind(order_id)
+                .fetch_one(&mut *tx)
+                .await?
+        }
+    };
+
+    let checkout_response = ProductCheckoutResponse {
+        id: order_id,
+        products: checkout_items,
+        status: final_status,
+        payment_url: gw.payment_url,
+        total_amount,
+    };
+    let (status_code, Json(envelope)) = ApiResponse::created(checkout_response);
+    let response_json: Value = serde_json::to_value(&envelope)
+        .map_err(|e| AppError::Internal(format!("Failed to serialize checkout response: {e}")))?;
+
+    complete_idempotency_key(&mut tx, scoped_idem_key, status_code, &response_json).await?;
+    tx.commit().await?;
+    clear_redis_idempotency_lock(&state.redis, scoped_idem_key).await;
+
+    Ok((status_code, Json(envelope)).into_response())
+}
+
+async fn compensate_or_defer(
+    state: &AppState,
+    order_id: Uuid,
+    scoped_idem_key: &str,
+    can_compensate: bool,
+) -> AppResult<()> {
+    if !can_compensate {
+        tracing::warn!(
+            order_id = %order_id,
+            key = %scoped_idem_key,
+            "Ambiguous gateway failure; leaving order in CREATING_PAYMENT for reconciliation"
+        );
+        return Ok(());
+    }
+
+    let mut tx = state.db.begin().await?;
+
+    let compensated = sqlx::query(
+        r#"
+            UPDATE orders
+            SET status = $1, version = version + 1, updated_at = NOW()
+            WHERE id = $2 AND status = $3
+        "#,
+    )
+    .bind(OrderStatus::Failed)
+    .bind(order_id)
+    .bind(OrderStatus::CreatingPayment)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1;
+
+    if compensated {
+        restore_order_stock(&mut tx, order_id).await?;
+        tx.commit().await?;
+
+        invalidate_products(&state.redis).await;
+        mark_idempotency_failed(state, scoped_idem_key).await;
+    } else {
+        tx.rollback().await?;
+        clear_redis_idempotency_lock(&state.redis, scoped_idem_key).await;
+    }
+
+    Ok(())
+}
+
 /// Creates a checkout order, reserves stock atomically, and generates a payment URL.
 #[utoipa::path(
     post,
@@ -217,9 +382,9 @@ async fn create_order_tx1(
     request_body = ProductCheckoutRequest,
     responses(
         (status = 201, description = "Order created and awaiting payment (or replayed from idempotency cache)", body = ApiResponse<ProductCheckoutResponse>),
-        (status = 400, description = "Invalid payload, missing/invalid Idempotency-Key, duplicate productId, or insufficient stock", body = ErrorResponse),
+        (status = 400, description = "Invalid payload, missing/invalid Idempotency-Key, duplicate product_id, or insufficient stock", body = ErrorResponse),
         (status = 401, description = "Unauthorized", body = ErrorResponse),
-        (status = 409, description = "Price changed (expectedTotal mismatch), checkout still processing, or prior attempt failed", body = ErrorResponse),
+        (status = 409, description = "Price changed (expected_total mismatch), checkout still processing, or prior attempt failed", body = ErrorResponse),
         (status = 422, description = "Idempotency-Key reused with a different payload", body = ErrorResponse),
         (status = 503, description = "Payment gateway unavailable or circuit breaker open", body = ErrorResponse),
     )
@@ -234,7 +399,6 @@ pub async fn checkout_products(
 
     check_no_duplicates(&payload.items)?;
 
-    // Consistent lock ordering: sort product_id ASC before locking/updating DB rows.
     payload.items.sort_by_key(|i| i.product_id);
 
     let payload_hash = compute_payload_hash(&payload)?;
@@ -263,148 +427,24 @@ pub async fn checkout_products(
         };
     invalidate_products(&state.redis).await;
 
-    let request_dispatched = Arc::new(AtomicBool::new(false));
-    let definite_reject = Arc::new(AtomicBool::new(false));
-    let dispatched_ref = request_dispatched.clone();
-    let reject_ref = definite_reject.clone();
-
-    let http_client = state.http.clone();
-    let gw_url = state.payment_gateway_url.clone();
-    let gateway_res: Result<MockChargeResponse, AppError> = state
-        .gateway_cb
-        .call(|| async move {
-            dispatched_ref.store(true, Ordering::SeqCst);
-            let resp = http_client
-                .post(&gw_url)
-                .json(&serde_json::json!({
-                    "order_id": order_id,
-                    "amount": total_amount,
-                }))
-                .send()
-                .await
-                .map_err(|e| {
-                    if e.is_connect() {
-                        reject_ref.store(true, Ordering::SeqCst);
-                    }
-                    tracing::warn!(error = %e, order_id = %order_id, is_timeout = e.is_timeout(), "Payment gateway request failed");
-                    AppError::ServiceUnavailable(
-                        "Payment gateway is currently unreachable, please try again shortly".into(),
-                    )
-                })?;
-
-            if resp.status().is_client_error() {
-                reject_ref.store(true, Ordering::SeqCst);
-                tracing::warn!(status = %resp.status(), order_id = %order_id, "Payment gateway rejected checkout request (4xx)");
-                return Err(AppError::BadRequest(
-                    "Payment gateway rejected the checkout request".into(),
-                ));
-            }
-
-            if !resp.status().is_success() {
-                tracing::warn!(status = %resp.status(), order_id = %order_id, "Payment gateway returned error status");
-                return Err(AppError::ServiceUnavailable(
-                    "Payment gateway returned an error, please try again shortly".into(),
-                ));
-            }
-
-            resp.json::<MockChargeResponse>()
-                .await
-                .map_err(|e| AppError::Internal(format!("Invalid gateway response: {e}")))
-        })
-        .await;
-
-    match gateway_res {
-        Ok(gw) => {
-            let mut tx = state.db.begin().await?;
-
-            // Keep PAID if a fast webhook already finalized the order before Tx #2 ran.
-            let updated_status: Option<OrderStatus> = sqlx::query_scalar(
-                r#"
-                    UPDATE orders
-                    SET status = $1, payment_url = $2, version = version + 1, updated_at = NOW()
-                    WHERE id = $3 AND status = $4
-                    RETURNING status
-                "#,
-            )
-            .bind(OrderStatus::WaitingPayment)
-            .bind(&gw.payment_url)
-            .bind(order_id)
-            .bind(OrderStatus::CreatingPayment)
-            .fetch_optional(&mut *tx)
-            .await?;
-
-            let final_status = match updated_status {
-                Some(status) => status,
-                None => {
-                    sqlx::query_scalar("SELECT status FROM orders WHERE id = $1")
-                        .bind(order_id)
-                        .fetch_one(&mut *tx)
-                        .await?
-                }
-            };
-
-            let checkout_response = ProductCheckoutResponse {
-                id: order_id,
-                products: checkout_items,
-                status: final_status,
-                payment_url: gw.payment_url,
+    match charge_gateway(&state, order_id, total_amount).await {
+        GatewayOutcome::Accepted(gw) => {
+            finalize_success(
+                &state,
+                order_id,
+                &scoped_idem_key,
                 total_amount,
-            };
-            let (status_code, Json(envelope)) = ApiResponse::created(checkout_response);
-            let response_json: Value = serde_json::to_value(&envelope).map_err(|e| {
-                AppError::Internal(format!("Failed to serialize checkout response: {e}"))
-            })?;
-
-            complete_idempotency_key(&mut tx, &scoped_idem_key, status_code, &response_json)
-                .await?;
-            tx.commit().await?;
-            clear_redis_idempotency_lock(&state.redis, &scoped_idem_key).await;
-
-            Ok((status_code, Json(envelope)).into_response())
+                checkout_items,
+                gw,
+            )
+            .await
         }
-        Err(err) => {
-            let can_compensate = !request_dispatched.load(Ordering::SeqCst)
-                || definite_reject.load(Ordering::SeqCst);
-
-            if can_compensate {
-                let mut tx = state.db.begin().await?;
-
-                let compensated = sqlx::query(
-                    r#"
-                        UPDATE orders
-                        SET status = $1, version = version + 1, updated_at = NOW()
-                        WHERE id = $2 AND status = $3
-                    "#,
-                )
-                .bind(OrderStatus::Failed)
-                .bind(order_id)
-                .bind(OrderStatus::CreatingPayment)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected()
-                    == 1;
-
-                if compensated {
-                    restore_order_stock(&mut tx, order_id).await?;
-                    tx.commit().await?;
-
-                    invalidate_products(&state.redis).await;
-                    mark_idempotency_failed(&state, &scoped_idem_key).await;
-                } else {
-                    // A webhook (or the reconciler) already finalized this order: it restored
-                    // the stock and resolved the idempotency key, so restoring again would
-                    // double-count stock. Only release our Redis lock.
-                    tx.rollback().await?;
-                    clear_redis_idempotency_lock(&state.redis, &scoped_idem_key).await;
-                }
-            } else {
-                tracing::warn!(
-                    order_id = %order_id,
-                    key = %scoped_idem_key,
-                    "Ambiguous gateway failure; leaving order in CREATING_PAYMENT for reconciliation"
-                );
-            }
-
+        GatewayOutcome::DefiniteReject(err) => {
+            compensate_or_defer(&state, order_id, &scoped_idem_key, true).await?;
+            Err(err)
+        }
+        GatewayOutcome::Ambiguous(err) => {
+            compensate_or_defer(&state, order_id, &scoped_idem_key, false).await?;
             Err(err)
         }
     }

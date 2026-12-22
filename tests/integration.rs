@@ -172,8 +172,8 @@ async fn checkout_concurrency_prevents_overselling() {
                 .header(header::COOKIE, ck)
                 .header("Idempotency-Key", Uuid::new_v4().to_string())
                 .json(&json!({
-                    "items": [{ "productId": 1, "qty": 1 }],
-                    "expectedTotal": 100000
+                    "items": [{ "product_id": 1, "qty": 1 }],
+                    "expected_total": 100000
                 }))
                 .send()
                 .await
@@ -222,15 +222,15 @@ async fn checkout_reverse_order_causes_zero_deadlocks() {
         let url = format!("{}/api/checkout", env.base_url);
         let ck = cookie.clone();
         let items = if i % 2 == 0 {
-            json!([{ "productId": 1, "qty": 1 }, { "productId": 2, "qty": 1 }])
+            json!([{ "product_id": 1, "qty": 1 }, { "product_id": 2, "qty": 1 }])
         } else {
-            json!([{ "productId": 2, "qty": 1 }, { "productId": 1, "qty": 1 }])
+            json!([{ "product_id": 2, "qty": 1 }, { "product_id": 1, "qty": 1 }])
         };
         handles.push(tokio::spawn(async move {
             c.post(url)
                 .header(header::COOKIE, ck)
                 .header("Idempotency-Key", Uuid::new_v4().to_string())
-                .json(&json!({ "items": items, "expectedTotal": 30000 }))
+                .json(&json!({ "items": items, "expected_total": 30000 }))
                 .send()
                 .await
                 .unwrap()
@@ -260,8 +260,8 @@ async fn checkout_idempotency_replay_and_422_on_different_payload() {
 
     let key = Uuid::new_v4().to_string();
     let payload = json!({
-        "items": [{ "productId": 1, "qty": 1 }],
-        "expectedTotal": 50000
+        "items": [{ "product_id": 1, "qty": 1 }],
+        "expected_total": 50000
     });
 
     let r1 = client
@@ -292,8 +292,8 @@ async fn checkout_idempotency_replay_and_422_on_different_payload() {
         .header(header::COOKIE, &cookie)
         .header("Idempotency-Key", &key)
         .json(&json!({
-            "items": [{ "productId": 1, "qty": 2 }],
-            "expectedTotal": 100000
+            "items": [{ "product_id": 1, "qty": 2 }],
+            "expected_total": 100000
         }))
         .send()
         .await
@@ -322,8 +322,8 @@ async fn anti_idor_on_orders_cancel_stream_and_wallet() {
         .header(header::COOKIE, &cookie_a)
         .header("Idempotency-Key", Uuid::new_v4().to_string())
         .json(&json!({
-            "items": [{ "productId": 1, "qty": 1 }],
-            "expectedTotal": 250000
+            "items": [{ "product_id": 1, "qty": 1 }],
+            "expected_total": 250000
         }))
         .send()
         .await
@@ -391,8 +391,8 @@ async fn webhook_rejects_fake_hmac_and_records_outbox_on_paid() {
         .header(header::COOKIE, &cookie)
         .header("Idempotency-Key", Uuid::new_v4().to_string())
         .json(&json!({
-            "items": [{ "productId": 1, "qty": 1 }],
-            "expectedTotal": 1500000
+            "items": [{ "product_id": 1, "qty": 1 }],
+            "expected_total": 1500000
         }))
         .send()
         .await
@@ -611,8 +611,8 @@ async fn webhook_failed_during_checkout_does_not_double_restore_stock() {
                 .header(header::COOKIE, cookie)
                 .header("Idempotency-Key", Uuid::new_v4().to_string())
                 .json(&json!({
-                    "items": [{ "productId": 1, "qty": 2 }],
-                    "expectedTotal": 2000
+                    "items": [{ "product_id": 1, "qty": 2 }],
+                    "expected_total": 2000
                 }))
                 .send()
                 .await
@@ -690,8 +690,8 @@ async fn webhook_paid_resolves_idempotency_key_after_ambiguous_checkout() {
 
     let key = Uuid::new_v4().to_string();
     let payload = json!({
-        "items": [{ "productId": 1, "qty": 1 }],
-        "expectedTotal": 75000
+        "items": [{ "product_id": 1, "qty": 1 }],
+        "expected_total": 75000
     });
     let send_checkout = || {
         client
@@ -843,8 +843,8 @@ async fn cancel_order_enforces_if_match_and_restores_stock() {
         .header(header::COOKIE, &cookie)
         .header("Idempotency-Key", Uuid::new_v4().to_string())
         .json(&json!({
-            "items": [{ "productId": 1, "qty": 2 }],
-            "expectedTotal": 200000
+            "items": [{ "product_id": 1, "qty": 2 }],
+            "expected_total": 200000
         }))
         .send()
         .await

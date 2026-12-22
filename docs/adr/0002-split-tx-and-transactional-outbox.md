@@ -12,7 +12,7 @@ Holding a PostgreSQL transaction open across an external HTTP call exhausts the 
 ## Decision
 
 1. **Split checkout into short transactions around the external HTTP call:**
-   - **Tx #1:** Acquire consistent row locks (`product_id ASC`), atomically decrement stock (`WHERE stock >= qty`), validate `expectedTotal`, insert order as `CREATING_PAYMENT` and `order_items`, then `COMMIT`.
+   - **Tx #1:** Acquire consistent row locks (`product_id ASC`), atomically decrement stock (`WHERE stock >= qty`), validate `expected_total`, insert order as `CREATING_PAYMENT` and `order_items`, then `COMMIT`.
    - **External call (outside DB tx):** Call the payment gateway via `reqwest` with a 5-second timeout wrapped in a thread-safe `CircuitBreaker` (`Closed` -> `Open` -> `HalfOpen` with RAII probe-slot guard).
    - **Tx #2 (success):** Transition order to `WAITING_PAYMENT`, save `payment_url`, and mark `idempotency_keys` as `COMPLETED`.
    - **Compensating Tx (failure):** Transition order to `FAILED`, restore product stock in consistent order, invalidate product caches, and mark `idempotency_keys` as `FAILED`.

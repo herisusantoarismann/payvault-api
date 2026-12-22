@@ -103,6 +103,23 @@ impl CircuitBreaker {
         res
     }
 
+    pub async fn call_classified<F, Fut, T, P>(&self, op: F, is_failure: P) -> AppResult<T>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = T>,
+        P: FnOnce(&T) -> bool,
+    {
+        let permit = self.acquire()?;
+        let outcome = op().await;
+        let synthetic = if is_failure(&outcome) {
+            Err(AppError::ServiceUnavailable(String::new()))
+        } else {
+            Ok(())
+        };
+        permit.finish(&synthetic);
+        Ok(outcome)
+    }
+
     fn lock_inner(&self) -> std::sync::MutexGuard<'_, CircuitInner> {
         self.inner
             .lock()
