@@ -1,9 +1,13 @@
 use std::{
     future::Future,
-    sync::LazyLock,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, LazyLock,
+    },
     time::Duration,
 };
 
+use futures_util::StreamExt;
 use moka::future::Cache;
 use redis::{aio::ConnectionManager, AsyncCommands};
 use serde::{de::DeserializeOwned, Serialize};
@@ -190,4 +194,67 @@ pub async fn invalidate_products(redis: &ConnectionManager) {
 /// Clears all entries from the local L1 cache (called by Redis Pub/Sub listener).
 pub fn clear_l1_cache() {
     L1_CACHE.invalidate_all();
+}
+
+/// Spawns a background task subscribed to [`PRODUCTS_INVALIDATION_CHANNEL`] so all
+/// API instances clear their local L1 cache when any instance invalidates products.
+pub fn spawn_l1_invalidation_listener(redis_url: String, shutdown: Arc<AtomicBool>) {
+    tokio::spawn(async move {
+        let mut backoff_secs = 1u64;
+        while !shutdown.load(Ordering::Relaxed) {
+            let client = match redis::Client::open(redis_url.as_str()) {
+                Ok(c) => c,
+                Err(err) => {
+                    tracing::warn!(error = %err, "Failed to create Redis client for L1 invalidation");
+                    tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                    backoff_secs = (backoff_secs * 2).min(30);
+                    continue;
+                }
+            };
+
+            let mut pubsub = match client.get_async_pubsub().await {
+                Ok(ps) => ps,
+                Err(err) => {
+                    tracing::warn!(error = %err, "Failed to connect Redis Pub/Sub for L1 invalidation");
+                    tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                    backoff_secs = (backoff_secs * 2).min(30);
+                    continue;
+                }
+            };
+
+            if let Err(err) = pubsub.subscribe(PRODUCTS_INVALIDATION_CHANNEL).await {
+                tracing::warn!(error = %err, "Failed to subscribe to L1 invalidation channel");
+                tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                backoff_secs = (backoff_secs * 2).min(30);
+                continue;
+            }
+
+            backoff_secs = 1;
+            tracing::info!(channel = PRODUCTS_INVALIDATION_CHANNEL, "L1 cache invalidation listener subscribed");
+
+            let mut stream = pubsub.on_message();
+            loop {
+                tokio::select! {
+                    maybe_msg = stream.next() => {
+                        match maybe_msg {
+                            Some(_) => {
+                                clear_l1_cache();
+                                tracing::debug!("Cleared local L1 cache from Pub/Sub invalidation event");
+                            }
+                            None => {
+                                tracing::warn!("L1 cache invalidation Pub/Sub stream ended, reconnecting");
+                                break;
+                            }
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                        if shutdown.load(Ordering::Relaxed) {
+                            tracing::info!("Stopping L1 cache invalidation listener");
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    });
 }
