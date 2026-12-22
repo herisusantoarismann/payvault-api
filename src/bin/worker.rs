@@ -10,7 +10,10 @@ use payvault_api::{
     config::AppState,
     infra::{
         cache::invalidate_products,
-        idempotency::{clear_redis_idempotency_lock, IdempotencyStatus},
+        idempotency::{
+            clear_redis_idempotency_lock, complete_order_idempotency_keys,
+            fail_order_idempotency_keys, IdempotencyStatus,
+        },
         order_events::publish_order_event,
     },
     routes::{
@@ -242,20 +245,8 @@ async fn reconcile_stale_orders(state: &AppState) -> Result<usize, sqlx::Error> 
                         "total_amount": order.total_amount,
                     }
                 });
-                let keys: Vec<String> = sqlx::query_scalar(
-                    r#"
-                        UPDATE idempotency_keys
-                        SET status = $1, response_code = 200, response_body = $2
-                        WHERE order_id = $3 AND status = $4
-                        RETURNING key
-                    "#,
-                )
-                .bind(IdempotencyStatus::Completed)
-                .bind(&reconciled_body)
-                .bind(order.id)
-                .bind(IdempotencyStatus::Processing)
-                .fetch_all(&mut *tx)
-                .await?;
+                let keys =
+                    complete_order_idempotency_keys(&mut tx, order.id, &reconciled_body).await?;
                 cleared_idem_keys.extend(keys);
 
                 tx.commit().await?;
@@ -282,19 +273,7 @@ async fn reconcile_stale_orders(state: &AppState) -> Result<usize, sqlx::Error> 
 
                 restore_order_stock(&mut tx, order.id).await?;
 
-                let keys: Vec<String> = sqlx::query_scalar(
-                    r#"
-                        UPDATE idempotency_keys
-                        SET status = $1
-                        WHERE order_id = $2 AND status = $3
-                        RETURNING key
-                    "#,
-                )
-                .bind(IdempotencyStatus::Failed)
-                .bind(order.id)
-                .bind(IdempotencyStatus::Processing)
-                .fetch_all(&mut *tx)
-                .await?;
+                let keys = fail_order_idempotency_keys(&mut tx, order.id).await?;
                 cleared_idem_keys.extend(keys);
 
                 tx.commit().await?;

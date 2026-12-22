@@ -8,7 +8,13 @@ use crate::{
     config::AppState,
     error::{AppError, AppResult},
     infra::{
-        cache::invalidate_products, hmac::verify_hmac_sha256, order_events::publish_order_event,
+        cache::invalidate_products,
+        hmac::verify_hmac_sha256,
+        idempotency::{
+            clear_redis_idempotency_lock, complete_order_idempotency_keys,
+            fail_order_idempotency_keys,
+        },
+        order_events::publish_order_event,
     },
     response::{ApiResponse, ErrorResponse, MessageResponse},
     routes::orders::{restore_order_stock, OrderStatus},
@@ -106,7 +112,9 @@ pub async fn payment_webhook(
         ));
     }
 
-    let (next_status, restored_stock) = match payload.event {
+    // A checkout whose gateway call was ambiguous leaves its idempotency key PROCESSING.
+    // Resolve it here too, otherwise retries with that key would get 409 until it expires.
+    let (next_status, restored_stock, resolved_keys) = match payload.event {
         PaymentWebhookEvent::Paid => {
             if payload.amount != order.total_amount {
                 return Err(AppError::BadRequest("Payment amount mismatch".into()));
@@ -139,7 +147,18 @@ pub async fn payment_webhook(
             .execute(&mut *tx)
             .await?;
 
-            (OrderStatus::Paid, false)
+            let replay_body = serde_json::json!({
+                "success": true,
+                "message": "Order paid",
+                "data": {
+                    "id": order.id,
+                    "status": OrderStatus::Paid,
+                    "total_amount": order.total_amount,
+                }
+            });
+            let keys = complete_order_idempotency_keys(&mut tx, order.id, &replay_body).await?;
+
+            (OrderStatus::Paid, false, keys)
         }
         event @ (PaymentWebhookEvent::Failed | PaymentWebhookEvent::Expired) => {
             let status_enum = if event == PaymentWebhookEvent::Failed {
@@ -161,11 +180,16 @@ pub async fn payment_webhook(
             .await?;
 
             restore_order_stock(&mut tx, order.id).await?;
-            (status_enum, true)
+            let keys = fail_order_idempotency_keys(&mut tx, order.id).await?;
+            (status_enum, true, keys)
         }
     };
 
     tx.commit().await?;
+
+    for key in &resolved_keys {
+        clear_redis_idempotency_lock(&state.redis, key).await;
+    }
 
     if restored_stock {
         invalidate_products(&state.redis).await;

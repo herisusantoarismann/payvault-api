@@ -255,6 +255,55 @@ pub async fn complete_idempotency_key(
     Ok(())
 }
 
+/// Marks every still-`PROCESSING` key linked to `order_id` as `COMPLETED` with a replayable body.
+///
+/// Used when an order is finalized as paid outside the original checkout request
+/// (webhook or reconciler). Returns the resolved keys so callers can clear their Redis locks
+/// after commit.
+pub async fn complete_order_idempotency_keys(
+    tx: &mut Transaction<'_, Postgres>,
+    order_id: Uuid,
+    response_body: &Value,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        r#"
+            UPDATE idempotency_keys
+            SET status = $1, response_code = $2, response_body = $3
+            WHERE order_id = $4 AND status = $5
+            RETURNING key
+        "#,
+    )
+    .bind(IdempotencyStatus::Completed)
+    .bind(StatusCode::OK.as_u16() as i32)
+    .bind(response_body)
+    .bind(order_id)
+    .bind(IdempotencyStatus::Processing)
+    .fetch_all(&mut **tx)
+    .await
+}
+
+/// Marks every still-`PROCESSING` key linked to `order_id` as `FAILED`.
+///
+/// Returns the resolved keys so callers can clear their Redis locks after commit.
+pub async fn fail_order_idempotency_keys(
+    tx: &mut Transaction<'_, Postgres>,
+    order_id: Uuid,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        r#"
+            UPDATE idempotency_keys
+            SET status = $1
+            WHERE order_id = $2 AND status = $3
+            RETURNING key
+        "#,
+    )
+    .bind(IdempotencyStatus::Failed)
+    .bind(order_id)
+    .bind(IdempotencyStatus::Processing)
+    .fetch_all(&mut **tx)
+    .await
+}
+
 pub async fn mark_idempotency_failed(state: &AppState, scoped_key: &str) {
     if let Err(err) = sqlx::query("UPDATE idempotency_keys SET status = $1 WHERE key = $2")
         .bind(IdempotencyStatus::Failed)
