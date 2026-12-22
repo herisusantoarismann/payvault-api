@@ -1,0 +1,6 @@
+/target
+/.git
+/.env
+/k6
+/docs
+*.log
