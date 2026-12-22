@@ -1,6 +1,5 @@
 use futures_util::stream::{self, StreamExt};
 use serde_json::Value;
-use sqlx::FromRow;
 use uuid::Uuid;
 
 use crate::{
@@ -26,7 +25,6 @@ pub const OUTBOX_LEASE_SECS: f64 = 30.0;
 pub const RECONCILE_BATCH_SIZE: i64 = 32;
 pub const RECONCILE_CONCURRENCY: usize = 8;
 
-#[derive(FromRow)]
 struct OutboxEventRow {
     id: Uuid,
     event_type: String,
@@ -35,20 +33,17 @@ struct OutboxEventRow {
     attempts: i32,
 }
 
-#[derive(FromRow)]
 struct StaleOrderRow {
     id: Uuid,
     user_id: Uuid,
     total_amount: i64,
 }
 
-#[derive(FromRow)]
 struct AuditStateRow {
     last_entry_id: i64,
     running_sum: i64,
 }
 
-#[derive(FromRow)]
 struct AuditDeltaRow {
     max_id: i64,
     delta_sum: i64,
@@ -83,7 +78,8 @@ fn dispatch_outbox_event(event: &OutboxEventRow) -> Result<(), &'static str> {
 }
 
 async fn claim_outbox_batch(state: &AppState) -> Result<Vec<OutboxEventRow>, sqlx::Error> {
-    let mut events = sqlx::query_as::<_, OutboxEventRow>(
+    let mut events = sqlx::query_as!(
+        OutboxEventRow,
         r#"
             WITH claimed AS (
                 SELECT id
@@ -98,13 +94,18 @@ async fn claim_outbox_batch(state: &AppState) -> Result<Vec<OutboxEventRow>, sql
                 next_retry_at = NOW() + make_interval(secs => $2)
             FROM claimed
             WHERE o.id = claimed.id
-            RETURNING o.id, o.event_type, o.payload, o.queue_tier, o.attempts
+            RETURNING
+                o.id,
+                o.event_type,
+                o.payload,
+                o.queue_tier AS "queue_tier: OutboxTier",
+                o.attempts
         "#,
+        OUTBOX_BATCH_SIZE,
+        OUTBOX_LEASE_SECS,
+        OutboxStatus::Pending as OutboxStatus,
+        OutboxTier::Critical as OutboxTier,
     )
-    .bind(OUTBOX_BATCH_SIZE)
-    .bind(OUTBOX_LEASE_SECS)
-    .bind(OutboxStatus::Pending)
-    .bind(OutboxTier::Critical)
     .fetch_all(&state.db)
     .await?;
 
@@ -125,17 +126,17 @@ pub async fn process_outbox_batch(state: &AppState) -> Result<usize, sqlx::Error
     for event in events {
         match dispatch_outbox_event(&event) {
             Ok(()) => {
-                let updated = sqlx::query(
+                let updated = sqlx::query!(
                     r#"
                         UPDATE outbox_events
                         SET status = $1
                         WHERE id = $2 AND status = $3 AND attempts = $4
                     "#,
+                    OutboxStatus::Sent as OutboxStatus,
+                    event.id,
+                    OutboxStatus::Pending as OutboxStatus,
+                    event.attempts,
                 )
-                .bind(OutboxStatus::Sent)
-                .bind(event.id)
-                .bind(OutboxStatus::Pending)
-                .bind(event.attempts)
                 .execute(&state.db)
                 .await?
                 .rows_affected();
@@ -150,17 +151,17 @@ pub async fn process_outbox_batch(state: &AppState) -> Result<usize, sqlx::Error
             }
             Err(reason) => {
                 if event.attempts >= MAX_OUTBOX_ATTEMPTS {
-                    let updated = sqlx::query(
+                    let updated = sqlx::query!(
                         r#"
                             UPDATE outbox_events
                             SET status = $1
                             WHERE id = $2 AND status = $3 AND attempts = $4
                         "#,
+                        OutboxStatus::Dead as OutboxStatus,
+                        event.id,
+                        OutboxStatus::Pending as OutboxStatus,
+                        event.attempts,
                     )
-                    .bind(OutboxStatus::Dead)
-                    .bind(event.id)
-                    .bind(OutboxStatus::Pending)
-                    .bind(event.attempts)
                     .execute(&state.db)
                     .await?
                     .rows_affected();
@@ -184,17 +185,17 @@ pub async fn process_outbox_batch(state: &AppState) -> Result<usize, sqlx::Error
                 } else {
                     let jitter_seed = Uuid::new_v4().as_u128() as u64;
                     let backoff_secs = compute_backoff_secs(event.attempts, jitter_seed);
-                    let updated = sqlx::query(
+                    let updated = sqlx::query!(
                         r#"
                             UPDATE outbox_events
                             SET next_retry_at = NOW() + make_interval(secs => $1)
                             WHERE id = $2 AND status = $3 AND attempts = $4
                         "#,
+                        backoff_secs,
+                        event.id,
+                        OutboxStatus::Pending as OutboxStatus,
+                        event.attempts,
                     )
-                    .bind(backoff_secs)
-                    .bind(event.id)
-                    .bind(OutboxStatus::Pending)
-                    .bind(event.attempts)
                     .execute(&state.db)
                     .await?
                     .rows_affected();
@@ -261,17 +262,17 @@ async fn reconcile_single_order(
     };
 
     let mut tx = state.db.begin().await?;
-    let locked_status: Option<OrderStatus> = sqlx::query_scalar(
+    let locked_status = sqlx::query_scalar!(
         r#"
-            SELECT status
+            SELECT status AS "status: OrderStatus"
             FROM orders
             WHERE id = $1 AND status IN ($2, $3)
             FOR UPDATE SKIP LOCKED
         "#,
+        order.id,
+        OrderStatus::WaitingPayment as OrderStatus,
+        OrderStatus::CreatingPayment as OrderStatus,
     )
-    .bind(order.id)
-    .bind(OrderStatus::WaitingPayment)
-    .bind(OrderStatus::CreatingPayment)
     .fetch_optional(&mut *tx)
     .await?;
 
@@ -282,15 +283,15 @@ async fn reconcile_single_order(
 
     match gw_status.as_str() {
         "PAID" if current_status.can_transition_to(OrderStatus::Paid) => {
-            sqlx::query(
+            sqlx::query!(
                 r#"
                     UPDATE orders
                     SET status = $1, version = version + 1, updated_at = NOW()
                     WHERE id = $2
                 "#,
+                OrderStatus::Paid as OrderStatus,
+                order.id,
             )
-            .bind(OrderStatus::Paid)
-            .bind(order.id)
             .execute(&mut *tx)
             .await?;
 
@@ -299,15 +300,15 @@ async fn reconcile_single_order(
                 "user_id": order.user_id,
                 "total_amount": order.total_amount,
             });
-            sqlx::query(
+            sqlx::query!(
                 r#"
                     INSERT INTO outbox_events (event_type, payload, queue_tier, status)
                     VALUES ('SEND_RECEIPT', $1, $2, $3)
                 "#,
+                &outbox_payload,
+                OutboxTier::Critical as OutboxTier,
+                OutboxStatus::Pending as OutboxStatus,
             )
-            .bind(&outbox_payload)
-            .bind(OutboxTier::Critical)
-            .bind(OutboxStatus::Pending)
             .execute(&mut *tx)
             .await?;
 
@@ -342,15 +343,15 @@ async fn reconcile_single_order(
                 return Ok(None);
             }
 
-            sqlx::query(
+            sqlx::query!(
                 r#"
                     UPDATE orders
                     SET status = $1, version = version + 1, updated_at = NOW()
                     WHERE id = $2
                 "#,
+                status_enum as OrderStatus,
+                order.id,
             )
-            .bind(status_enum)
-            .bind(order.id)
             .execute(&mut *tx)
             .await?;
 
@@ -378,7 +379,8 @@ pub async fn reconcile_stale_orders(state: &AppState) -> Result<usize, sqlx::Err
     let mut restored_any_stock = false;
 
     loop {
-        let stale_orders = sqlx::query_as::<_, StaleOrderRow>(
+        let stale_orders = sqlx::query_as!(
+            StaleOrderRow,
             r#"
                 SELECT id, user_id, total_amount
                 FROM orders
@@ -388,11 +390,11 @@ pub async fn reconcile_stale_orders(state: &AppState) -> Result<usize, sqlx::Err
                 ORDER BY created_at ASC
                 LIMIT $4
             "#,
+            OrderStatus::WaitingPayment as OrderStatus,
+            OrderStatus::CreatingPayment as OrderStatus,
+            &seen_ids,
+            RECONCILE_BATCH_SIZE,
         )
-        .bind(OrderStatus::WaitingPayment)
-        .bind(OrderStatus::CreatingPayment)
-        .bind(&seen_ids)
-        .bind(RECONCILE_BATCH_SIZE)
         .fetch_all(&state.db)
         .await?;
 
@@ -450,7 +452,7 @@ pub async fn reconcile_stale_orders(state: &AppState) -> Result<usize, sqlx::Err
 }
 
 pub async fn cleanup_idempotency_keys(state: &AppState) -> Result<(), sqlx::Error> {
-    let orphaned_keys: Vec<String> = sqlx::query_scalar(
+    let orphaned_keys = sqlx::query_scalar!(
         r#"
             UPDATE idempotency_keys
             SET status = $1
@@ -459,9 +461,9 @@ pub async fn cleanup_idempotency_keys(state: &AppState) -> Result<(), sqlx::Erro
               AND created_at < NOW() - INTERVAL '10 minutes'
             RETURNING key
         "#,
+        IdempotencyStatus::Failed as IdempotencyStatus,
+        IdempotencyStatus::Processing as IdempotencyStatus,
     )
-    .bind(IdempotencyStatus::Failed)
-    .bind(IdempotencyStatus::Processing)
     .fetch_all(&state.db)
     .await?;
 
@@ -469,7 +471,7 @@ pub async fn cleanup_idempotency_keys(state: &AppState) -> Result<(), sqlx::Erro
         clear_redis_idempotency_lock(&state.redis, key).await;
     }
 
-    let deleted = sqlx::query("DELETE FROM idempotency_keys WHERE expires_at <= NOW()")
+    let deleted = sqlx::query!("DELETE FROM idempotency_keys WHERE expires_at <= NOW()")
         .execute(&state.db)
         .await?
         .rows_affected();
@@ -486,14 +488,14 @@ pub async fn cleanup_idempotency_keys(state: &AppState) -> Result<(), sqlx::Erro
 }
 
 pub async fn cleanup_sent_outbox_events(state: &AppState) -> Result<u64, sqlx::Error> {
-    let deleted = sqlx::query(
+    let deleted = sqlx::query!(
         r#"
             DELETE FROM outbox_events
             WHERE status = $1
               AND created_at < NOW() - INTERVAL '7 days'
         "#,
+        OutboxStatus::Sent as OutboxStatus,
     )
-    .bind(OutboxStatus::Sent)
     .execute(&state.db)
     .await?
     .rows_affected();
@@ -508,7 +510,8 @@ pub async fn cleanup_sent_outbox_events(state: &AppState) -> Result<u64, sqlx::E
 pub async fn audit_ledger(state: &AppState) -> Result<(), sqlx::Error> {
     let mut tx = state.db.begin().await?;
 
-    let checkpoint = sqlx::query_as::<_, AuditStateRow>(
+    let checkpoint = sqlx::query_as!(
+        AuditStateRow,
         r#"
             SELECT last_entry_id, running_sum
             FROM ledger_audit_state
@@ -519,17 +522,18 @@ pub async fn audit_ledger(state: &AppState) -> Result<(), sqlx::Error> {
     .fetch_one(&mut *tx)
     .await?;
 
-    let delta = sqlx::query_as::<_, AuditDeltaRow>(
+    let delta = sqlx::query_as!(
+        AuditDeltaRow,
         r#"
             SELECT
-                COALESCE(MAX(id), $1)::BIGINT AS max_id,
-                COALESCE(SUM(amount), 0)::BIGINT AS delta_sum
+                COALESCE(MAX(id), $1)::BIGINT AS "max_id!",
+                COALESCE(SUM(amount), 0)::BIGINT AS "delta_sum!"
             FROM ledger_entries
             WHERE id > $1
               AND created_at < NOW() - INTERVAL '5 seconds'
         "#,
+        checkpoint.last_entry_id,
     )
-    .bind(checkpoint.last_entry_id)
     .fetch_one(&mut *tx)
     .await?;
 
@@ -543,9 +547,9 @@ pub async fn audit_ledger(state: &AppState) -> Result<(), sqlx::Error> {
         return Ok(());
     }
 
-    let unbalanced_tx: i64 = sqlx::query_scalar(
+    let unbalanced_tx = sqlx::query_scalar!(
         r#"
-            SELECT COUNT(*)::BIGINT
+            SELECT COUNT(*)::BIGINT AS "count!"
             FROM (
                 SELECT transaction_id
                 FROM ledger_entries
@@ -558,15 +562,15 @@ pub async fn audit_ledger(state: &AppState) -> Result<(), sqlx::Error> {
                 HAVING SUM(amount) <> 0
             ) t
         "#,
+        checkpoint.last_entry_id,
+        delta.max_id,
     )
-    .bind(checkpoint.last_entry_id)
-    .bind(delta.max_id)
     .fetch_one(&mut *tx)
     .await?;
 
     let new_sum = checkpoint.running_sum.saturating_add(delta.delta_sum);
 
-    sqlx::query(
+    sqlx::query!(
         r#"
             UPDATE ledger_audit_state
             SET last_entry_id = $1,
@@ -574,9 +578,9 @@ pub async fn audit_ledger(state: &AppState) -> Result<(), sqlx::Error> {
                 updated_at = NOW()
             WHERE id = 1
         "#,
+        delta.max_id,
+        new_sum,
     )
-    .bind(delta.max_id)
-    .bind(new_sum)
     .execute(&mut *tx)
     .await?;
 

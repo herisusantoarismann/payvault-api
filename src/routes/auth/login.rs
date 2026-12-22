@@ -14,7 +14,6 @@ use chrono::Utc;
 use jsonwebtoken::{encode, EncodingKey, Header};
 use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
-use sqlx::FromRow;
 use utoipa::ToSchema;
 use uuid::Uuid;
 use validator::Validate;
@@ -53,7 +52,6 @@ pub struct UserLoginRequest {
     pub password: String,
 }
 
-#[derive(FromRow)]
 struct UserLoginRow {
     id: Uuid,
     email: String,
@@ -117,13 +115,14 @@ pub async fn login_user(
     )
     .await?;
 
-    let user = sqlx::query_as::<_, UserLoginRow>(
+    let user = sqlx::query_as!(
+        UserLoginRow,
         r#"
             SELECT
                 u.id,
                 u.email,
                 u.password_hash,
-                u.role,
+                u.role AS "role: UserRole",
                 a.id AS account_id,
                 a.cached_balance
             FROM users u
@@ -133,9 +132,9 @@ pub async fn login_user(
             WHERE u.email = $1
               AND u.deleted_at IS NULL
         "#,
+        lowercase_email,
+        AccountType::UserWallet as AccountType,
     )
-    .bind(lowercase_email)
-    .bind(AccountType::UserWallet)
     .fetch_optional(&state.db)
     .await?;
 

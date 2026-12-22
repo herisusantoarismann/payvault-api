@@ -12,7 +12,6 @@ use axum::{
     Json,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::prelude::FromRow;
 use utoipa::{IntoParams, ToSchema};
 
 #[derive(Deserialize, IntoParams)]
@@ -30,7 +29,7 @@ pub struct ProductQuery {
     pub limit: Option<i64>,
 }
 
-#[derive(Serialize, Deserialize, ToSchema, FromRow)]
+#[derive(Serialize, Deserialize, ToSchema)]
 pub struct ProductItem {
     pub id: i32,
 
@@ -116,7 +115,8 @@ pub async fn get_products(
         let q_for_db = normalized_q.as_deref().map(escape_ilike_pattern);
 
         // Fetch limit + 1 rows so we know whether a next page exists without a COUNT(*) query.
-        let mut rows = sqlx::query_as::<_, ProductItem>(
+        let mut rows = sqlx::query_as!(
+            ProductItem,
             r#"
             SELECT id, name, price_idr, stock
             FROM products
@@ -125,10 +125,10 @@ pub async fn get_products(
             ORDER BY id ASC
             LIMIT $3
             "#,
+            q_for_db,
+            cursor,
+            limit + 1,
         )
-        .bind(q_for_db)
-        .bind(cursor)
-        .bind(limit + 1)
         .fetch_all(&state.db)
         .await?;
 
@@ -200,7 +200,8 @@ pub async fn update_product_price(
         ));
     }
 
-    let updated_product = sqlx::query_as::<_, ProductItem>(
+    let updated_product = sqlx::query_as!(
+        ProductItem,
         r#"
             UPDATE products
             SET
@@ -211,10 +212,10 @@ pub async fn update_product_price(
             WHERE id = $3
             RETURNING id, name, price_idr, stock
         "#,
+        payload.price_idr,
+        payload.stock,
+        product_id,
     )
-    .bind(payload.price_idr)
-    .bind(payload.stock)
-    .bind(product_id)
     .fetch_optional(&state.db)
     .await?
     .ok_or_else(|| AppError::NotFound("Product not found".into()))?;

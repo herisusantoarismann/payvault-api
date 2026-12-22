@@ -11,7 +11,6 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::FromRow;
 use utoipa::ToSchema;
 use uuid::Uuid;
 use validator::{Validate, ValidationError};
@@ -73,7 +72,6 @@ pub struct UserRegisterResponse {
     pub account: AccountResponse,
 }
 
-#[derive(FromRow)]
 struct UserRow {
     id: Uuid,
     email: String,
@@ -122,16 +120,16 @@ pub async fn register_user(
 
     let mut tx = state.db.begin().await?;
 
-    // Create User
-    let user = sqlx::query_as::<_, UserRow>(
+    let user = sqlx::query_as!(
+        UserRow,
         r#"
             INSERT INTO users (email, password_hash)
             VALUES ($1, $2)
             RETURNING id, email, created_at
         "#,
+        lowercase_email,
+        password_hash,
     )
-    .bind(lowercase_email)
-    .bind(password_hash)
     .fetch_one(&mut *tx)
     .await
     .map_err(|e| match e {
@@ -141,16 +139,16 @@ pub async fn register_user(
         other => AppError::Database(other),
     })?;
 
-    // Create User Wallet
-    let user_account = sqlx::query_as::<_, AccountResponse>(
+    let user_account = sqlx::query_as!(
+        AccountResponse,
         r#"
             INSERT INTO accounts (user_id, account_type)
             VALUES ($1, $2)
             RETURNING id, cached_balance AS balance
         "#,
+        user.id,
+        AccountType::UserWallet as AccountType,
     )
-    .bind(user.id)
-    .bind(AccountType::UserWallet)
     .fetch_one(&mut *tx)
     .await
     .map_err(|e| match e {

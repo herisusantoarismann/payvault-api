@@ -8,7 +8,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{FromRow, PgPool};
+use sqlx::PgPool;
 use utoipa::ToSchema;
 use uuid::Uuid;
 use validator::Validate;
@@ -89,7 +89,6 @@ pub struct ProductCheckoutResponse {
     pub payment_url: String,
 }
 
-#[derive(FromRow)]
 struct ProductLockedRow {
     id: i32,
     name: String,
@@ -122,7 +121,8 @@ async fn create_order_tx1(
     let product_ids: Vec<i32> = payload.items.iter().map(|i| i.product_id).collect();
     let qtys: Vec<i32> = payload.items.iter().map(|i| i.qty).collect();
 
-    let updated_rows = sqlx::query_as::<_, ProductLockedRow>(
+    let updated_rows = sqlx::query_as!(
+        ProductLockedRow,
         r#"
             UPDATE products p
             SET stock = p.stock - v.qty,
@@ -132,9 +132,9 @@ async fn create_order_tx1(
             WHERE p.id = v.id AND p.stock >= v.qty
             RETURNING p.id, p.name, p.price_idr
         "#,
+        &product_ids,
+        &qtys,
     )
-    .bind(&product_ids)
-    .bind(&qtys)
     .fetch_all(&mut *tx)
     .await?;
 
@@ -183,30 +183,30 @@ async fn create_order_tx1(
     }
 
     let order_id = Uuid::new_v4();
-    sqlx::query(
+    sqlx::query!(
         r#"
             INSERT INTO orders (id, user_id, total_amount, status)
             VALUES ($1, $2, $3, $4)
         "#,
+        order_id,
+        user_id,
+        total_amount,
+        OrderStatus::CreatingPayment as OrderStatus,
     )
-    .bind(order_id)
-    .bind(user_id)
-    .bind(total_amount)
-    .bind(OrderStatus::CreatingPayment)
     .execute(&mut *tx)
     .await?;
 
-    sqlx::query(
+    sqlx::query!(
         r#"
             INSERT INTO order_items (order_id, product_id, qty, unit_price)
             SELECT $1, v.product_id, v.qty, v.unit_price
             FROM unnest($2::int[], $3::int[], $4::bigint[]) AS v(product_id, qty, unit_price)
         "#,
+        order_id,
+        &product_ids,
+        &qtys,
+        &unit_prices,
     )
-    .bind(order_id)
-    .bind(&product_ids)
-    .bind(&qtys)
-    .bind(&unit_prices)
     .execute(&mut *tx)
     .await?;
 
@@ -300,28 +300,30 @@ async fn finalize_success(
 ) -> AppResult<Response> {
     let mut tx = state.db.begin().await?;
 
-    let updated_status: Option<OrderStatus> = sqlx::query_scalar(
+    let updated_status = sqlx::query_scalar!(
         r#"
             UPDATE orders
             SET status = $1, payment_url = $2, version = version + 1, updated_at = NOW()
             WHERE id = $3 AND status = $4
-            RETURNING status
+            RETURNING status AS "status: OrderStatus"
         "#,
+        OrderStatus::WaitingPayment as OrderStatus,
+        &gw.payment_url,
+        order_id,
+        OrderStatus::CreatingPayment as OrderStatus,
     )
-    .bind(OrderStatus::WaitingPayment)
-    .bind(&gw.payment_url)
-    .bind(order_id)
-    .bind(OrderStatus::CreatingPayment)
     .fetch_optional(&mut *tx)
     .await?;
 
     let final_status = match updated_status {
         Some(status) => status,
         None => {
-            sqlx::query_scalar("SELECT status FROM orders WHERE id = $1")
-                .bind(order_id)
-                .fetch_one(&mut *tx)
-                .await?
+            sqlx::query_scalar!(
+                r#"SELECT status AS "status: OrderStatus" FROM orders WHERE id = $1"#,
+                order_id,
+            )
+            .fetch_one(&mut *tx)
+            .await?
         }
     };
 
@@ -360,16 +362,16 @@ async fn compensate_or_defer(
 
     let mut tx = state.db.begin().await?;
 
-    let compensated = sqlx::query(
+    let compensated = sqlx::query!(
         r#"
             UPDATE orders
             SET status = $1, version = version + 1, updated_at = NOW()
             WHERE id = $2 AND status = $3
         "#,
+        OrderStatus::Failed as OrderStatus,
+        order_id,
+        OrderStatus::CreatingPayment as OrderStatus,
     )
-    .bind(OrderStatus::Failed)
-    .bind(order_id)
-    .bind(OrderStatus::CreatingPayment)
     .execute(&mut *tx)
     .await?
     .rows_affected()

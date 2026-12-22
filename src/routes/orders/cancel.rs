@@ -5,7 +5,6 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use sqlx::FromRow;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -19,7 +18,7 @@ use crate::{
 
 use super::{restore_order_stock, OrderStatus};
 
-#[derive(Serialize, ToSchema, FromRow)]
+#[derive(Serialize, ToSchema)]
 pub struct CancelOrderResponse {
     pub id: Uuid,
     pub status: OrderStatus,
@@ -30,7 +29,6 @@ pub struct CancelOrderResponse {
     pub updated_at: DateTime<Utc>,
 }
 
-#[derive(FromRow)]
 struct OrderForCancelRow {
     id: Uuid,
     status: OrderStatus,
@@ -86,16 +84,17 @@ pub async fn cancel_order(
 
     let mut tx = state.db.begin().await?;
 
-    let order = sqlx::query_as::<_, OrderForCancelRow>(
+    let order = sqlx::query_as!(
+        OrderForCancelRow,
         r#"
-            SELECT id, status, version
+            SELECT id, status AS "status: OrderStatus", version
             FROM orders
             WHERE id = $1 AND user_id = $2
             FOR UPDATE
         "#,
+        order_id,
+        auth.user_id,
     )
-    .bind(order_id)
-    .bind(auth.user_id)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| AppError::NotFound("Order not found".into()))?;
@@ -112,18 +111,19 @@ pub async fn cancel_order(
         ));
     }
 
-    let cancelled = sqlx::query_as::<_, CancelOrderResponse>(
+    let cancelled = sqlx::query_as!(
+        CancelOrderResponse,
         r#"
             UPDATE orders
             SET status = $1, version = version + 1, updated_at = NOW()
             WHERE id = $2 AND status = $3 AND version = $4
-            RETURNING id, status, version, updated_at
+            RETURNING id, status AS "status: OrderStatus", version, updated_at
         "#,
+        OrderStatus::Cancelled as OrderStatus,
+        order.id,
+        OrderStatus::WaitingPayment as OrderStatus,
+        expected_version,
     )
-    .bind(OrderStatus::Cancelled)
-    .bind(order.id)
-    .bind(OrderStatus::WaitingPayment)
-    .bind(expected_version)
     .fetch_one(&mut *tx)
     .await?;
 

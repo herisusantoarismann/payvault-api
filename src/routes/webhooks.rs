@@ -1,6 +1,5 @@
 use axum::{body::Bytes, extract::State, http::HeaderMap, Json};
 use serde::{Deserialize, Serialize};
-use sqlx::FromRow;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -42,7 +41,6 @@ struct OrderStatusEvent {
     status: OrderStatus,
 }
 
-#[derive(FromRow)]
 struct OrderWebhookRow {
     id: Uuid,
     user_id: Uuid,
@@ -91,15 +89,16 @@ pub async fn payment_webhook(
 
     let mut tx = state.db.begin().await?;
 
-    let order = sqlx::query_as::<_, OrderWebhookRow>(
+    let order = sqlx::query_as!(
+        OrderWebhookRow,
         r#"
-            SELECT id, user_id, status, total_amount
+            SELECT id, user_id, status AS "status: OrderStatus", total_amount
             FROM orders
             WHERE id = $1
             FOR UPDATE
         "#,
+        payload.order_id,
     )
-    .bind(payload.order_id)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| AppError::NotFound("Order not found".into()))?;
@@ -126,15 +125,15 @@ pub async fn payment_webhook(
                 return Err(AppError::BadRequest("Payment amount mismatch".into()));
             }
 
-            sqlx::query(
+            sqlx::query!(
                 r#"
                     UPDATE orders
                     SET status = $1, version = version + 1, updated_at = NOW()
                     WHERE id = $2
                 "#,
+                OrderStatus::Paid as OrderStatus,
+                order.id,
             )
-            .bind(OrderStatus::Paid)
-            .bind(order.id)
             .execute(&mut *tx)
             .await?;
 
@@ -143,15 +142,15 @@ pub async fn payment_webhook(
                 "user_id": order.user_id,
                 "total_amount": order.total_amount,
             });
-            sqlx::query(
+            sqlx::query!(
                 r#"
                     INSERT INTO outbox_events (event_type, payload, queue_tier, status)
                     VALUES ('SEND_RECEIPT', $1, $2, $3)
                 "#,
+                &outbox_payload,
+                OutboxTier::Critical as OutboxTier,
+                OutboxStatus::Pending as OutboxStatus,
             )
-            .bind(&outbox_payload)
-            .bind(OutboxTier::Critical)
-            .bind(OutboxStatus::Pending)
             .execute(&mut *tx)
             .await?;
 
@@ -169,15 +168,15 @@ pub async fn payment_webhook(
             (OrderStatus::Paid, false, keys)
         }
         status_enum => {
-            sqlx::query(
+            sqlx::query!(
                 r#"
                     UPDATE orders
                     SET status = $1, version = version + 1, updated_at = NOW()
                     WHERE id = $2
                 "#,
+                status_enum as OrderStatus,
+                order.id,
             )
-            .bind(status_enum)
-            .bind(order.id)
             .execute(&mut *tx)
             .await?;
 

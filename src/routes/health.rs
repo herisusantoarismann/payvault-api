@@ -74,7 +74,7 @@ pub async fn readyz(State(state): State<AppState>) -> (StatusCode, Json<ReadyRes
     let mut redis_conn = state.redis.clone();
     let (db_res, redis_res) = tokio::join!(
         timeout(PROBE_TIMEOUT, async {
-            sqlx::query("SELECT 1").execute(&state.db).await
+            sqlx::query!("SELECT 1 AS one").fetch_one(&state.db).await
         }),
         timeout(PROBE_TIMEOUT, async {
             redis::cmd("PING")

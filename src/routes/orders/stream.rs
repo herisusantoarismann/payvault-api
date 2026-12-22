@@ -6,7 +6,6 @@ use axum::{
 };
 use futures_util::{stream, Stream};
 use serde::{Deserialize, Serialize};
-use sqlx::FromRow;
 use tokio::sync::{broadcast::error::RecvError, mpsc};
 use uuid::Uuid;
 
@@ -19,7 +18,6 @@ use crate::{
 
 use super::{is_terminal_order_status, OrderStatus};
 
-#[derive(FromRow)]
 struct OrderStreamRow {
     id: Uuid,
     status: OrderStatus,
@@ -59,15 +57,16 @@ pub async fn stream_order_status(
     auth: AuthUser,
     Path(order_id): Path<Uuid>,
 ) -> AppResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
-    let order = sqlx::query_as::<_, OrderStreamRow>(
+    let order = sqlx::query_as!(
+        OrderStreamRow,
         r#"
-            SELECT id, status
+            SELECT id, status AS "status: OrderStatus"
             FROM orders
             WHERE id = $1 AND user_id = $2
         "#,
+        order_id,
+        auth.user_id,
     )
-    .bind(order_id)
-    .bind(auth.user_id)
     .fetch_optional(&state.db)
     .await?
     .ok_or_else(|| AppError::NotFound("Order not found".into()))?;
@@ -86,15 +85,16 @@ pub async fn stream_order_status(
             return;
         }
 
-        if let Ok(Some(latest)) = sqlx::query_as::<_, OrderStreamRow>(
+        if let Ok(Some(latest)) = sqlx::query_as!(
+            OrderStreamRow,
             r#"
-                SELECT id, status
+                SELECT id, status AS "status: OrderStatus"
                 FROM orders
                 WHERE id = $1 AND user_id = $2
             "#,
+            order.id,
+            auth.user_id,
         )
-        .bind(order.id)
-        .bind(auth.user_id)
         .fetch_optional(&state.db)
         .await
         {

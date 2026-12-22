@@ -67,11 +67,12 @@ pub async fn refresh_token(
     let redis_key = format!("refresh_family:{}", token_data.claims.family_id);
     let mut redis_conn = state.redis.clone();
 
-    let user_role: Option<UserRole> =
-        sqlx::query_scalar("SELECT role FROM users WHERE id = $1 AND deleted_at IS NULL")
-            .bind(token_data.claims.sub)
-            .fetch_optional(&state.db)
-            .await?;
+    let user_role = sqlx::query_scalar!(
+        r#"SELECT role AS "role: UserRole" FROM users WHERE id = $1 AND deleted_at IS NULL"#,
+        token_data.claims.sub,
+    )
+    .fetch_optional(&state.db)
+    .await?;
 
     let Some(role) = user_role else {
         let _: () = redis_conn.del(&redis_key).await.unwrap_or(());

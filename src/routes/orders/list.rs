@@ -6,7 +6,6 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use sqlx::FromRow;
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
@@ -20,7 +19,6 @@ use crate::{
 
 use super::OrderStatus;
 
-#[derive(FromRow)]
 struct OrderRow {
     id: Uuid,
     status: OrderStatus,
@@ -31,7 +29,6 @@ struct OrderRow {
     updated_at: DateTime<Utc>,
 }
 
-#[derive(FromRow)]
 struct OrderItemRow {
     order_id: Uuid,
     product_id: i32,
@@ -137,9 +134,17 @@ pub async fn list_orders(
         None => (None, None),
     };
 
-    let mut order_list = sqlx::query_as::<_, OrderRow>(
+    let mut order_list = sqlx::query_as!(
+        OrderRow,
         r#"
-            SELECT id, status, total_amount, payment_url, version, created_at, updated_at
+            SELECT
+                id,
+                status AS "status: OrderStatus",
+                total_amount,
+                payment_url,
+                version,
+                created_at,
+                updated_at
             FROM orders
             WHERE user_id = $1
                 AND created_at <= $2
@@ -149,14 +154,14 @@ pub async fn list_orders(
             ORDER BY created_at DESC, id DESC
             LIMIT $7
         "#,
+        auth.user_id,
+        snapshot_at,
+        params.from,
+        params.to,
+        cursor_ts,
+        cursor_id,
+        limit + 1,
     )
-    .bind(auth.user_id)
-    .bind(snapshot_at)
-    .bind(params.from)
-    .bind(params.to)
-    .bind(cursor_ts)
-    .bind(cursor_id)
-    .bind(limit + 1)
     .fetch_all(&state.db)
     .await?;
 
@@ -180,7 +185,8 @@ pub async fn list_orders(
     }
 
     let order_ids: Vec<Uuid> = order_list.iter().map(|o| o.id).collect();
-    let item_rows = sqlx::query_as::<_, OrderItemRow>(
+    let item_rows = sqlx::query_as!(
+        OrderItemRow,
         r#"
             SELECT
                 oi.order_id,
@@ -193,8 +199,8 @@ pub async fn list_orders(
             WHERE oi.order_id = ANY($1)
             ORDER BY oi.order_id, oi.product_id ASC
         "#,
+        &order_ids,
     )
-    .bind(&order_ids)
     .fetch_all(&state.db)
     .await?;
 

@@ -10,7 +10,7 @@ use redis::aio::ConnectionManager;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use sqlx::{FromRow, Postgres, Transaction};
+use sqlx::{Postgres, Transaction};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -31,7 +31,6 @@ pub enum IdempotencyStatus {
     Failed,
 }
 
-#[derive(FromRow)]
 struct IdempotencyRow {
     payload_hash: String,
     status: IdempotencyStatus,
@@ -128,7 +127,7 @@ pub async fn claim_idempotency_key(
         }
     }
 
-    let inserted: Option<String> = sqlx::query_scalar(
+    let inserted = sqlx::query_scalar!(
         r#"
             INSERT INTO idempotency_keys (key, user_id, payload_hash, status, expires_at, created_at)
             VALUES ($1, $2, $3, $4, NOW() + INTERVAL '24 hours', NOW())
@@ -144,11 +143,11 @@ pub async fn claim_idempotency_key(
             WHERE idempotency_keys.expires_at <= NOW()
             RETURNING key
         "#,
+        scoped_key,
+        user_id,
+        payload_hash,
+        IdempotencyStatus::Processing as IdempotencyStatus,
     )
-    .bind(scoped_key)
-    .bind(user_id)
-    .bind(payload_hash)
-    .bind(IdempotencyStatus::Processing)
     .fetch_optional(&state.db)
     .await?;
 
@@ -179,14 +178,19 @@ async fn check_existing_idempotency(
     action_label: &str,
     default_replay_status: StatusCode,
 ) -> AppResult<Option<IdempotencyClaim>> {
-    let existing = sqlx::query_as::<_, IdempotencyRow>(
+    let existing = sqlx::query_as!(
+        IdempotencyRow,
         r#"
-            SELECT payload_hash, status, response_code, response_body
+            SELECT
+                payload_hash,
+                status AS "status: IdempotencyStatus",
+                response_code,
+                response_body
             FROM idempotency_keys
             WHERE key = $1 AND expires_at > NOW()
         "#,
+        scoped_key,
     )
-    .bind(scoped_key)
     .fetch_optional(&state.db)
     .await?;
 
@@ -225,11 +229,13 @@ pub async fn attach_order_id(
     scoped_key: &str,
     order_id: Uuid,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE idempotency_keys SET order_id = $1 WHERE key = $2")
-        .bind(order_id)
-        .bind(scoped_key)
-        .execute(&mut **tx)
-        .await?;
+    sqlx::query!(
+        "UPDATE idempotency_keys SET order_id = $1 WHERE key = $2",
+        order_id,
+        scoped_key,
+    )
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 
@@ -239,17 +245,17 @@ pub async fn complete_idempotency_key(
     status_code: StatusCode,
     response_body: &Value,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(
+    sqlx::query!(
         r#"
             UPDATE idempotency_keys
             SET status = $1, response_code = $2, response_body = $3
             WHERE key = $4
         "#,
+        IdempotencyStatus::Completed as IdempotencyStatus,
+        status_code.as_u16() as i32,
+        response_body,
+        scoped_key,
     )
-    .bind(IdempotencyStatus::Completed)
-    .bind(status_code.as_u16() as i32)
-    .bind(response_body)
-    .bind(scoped_key)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -265,19 +271,19 @@ pub async fn complete_order_idempotency_keys(
     order_id: Uuid,
     response_body: &Value,
 ) -> Result<Vec<String>, sqlx::Error> {
-    sqlx::query_scalar(
+    sqlx::query_scalar!(
         r#"
             UPDATE idempotency_keys
             SET status = $1, response_code = $2, response_body = $3
             WHERE order_id = $4 AND status = $5
             RETURNING key
         "#,
+        IdempotencyStatus::Completed as IdempotencyStatus,
+        StatusCode::OK.as_u16() as i32,
+        response_body,
+        order_id,
+        IdempotencyStatus::Processing as IdempotencyStatus,
     )
-    .bind(IdempotencyStatus::Completed)
-    .bind(StatusCode::OK.as_u16() as i32)
-    .bind(response_body)
-    .bind(order_id)
-    .bind(IdempotencyStatus::Processing)
     .fetch_all(&mut **tx)
     .await
 }
@@ -289,27 +295,29 @@ pub async fn fail_order_idempotency_keys(
     tx: &mut Transaction<'_, Postgres>,
     order_id: Uuid,
 ) -> Result<Vec<String>, sqlx::Error> {
-    sqlx::query_scalar(
+    sqlx::query_scalar!(
         r#"
             UPDATE idempotency_keys
             SET status = $1
             WHERE order_id = $2 AND status = $3
             RETURNING key
         "#,
+        IdempotencyStatus::Failed as IdempotencyStatus,
+        order_id,
+        IdempotencyStatus::Processing as IdempotencyStatus,
     )
-    .bind(IdempotencyStatus::Failed)
-    .bind(order_id)
-    .bind(IdempotencyStatus::Processing)
     .fetch_all(&mut **tx)
     .await
 }
 
 pub async fn mark_idempotency_failed(state: &AppState, scoped_key: &str) {
-    if let Err(err) = sqlx::query("UPDATE idempotency_keys SET status = $1 WHERE key = $2")
-        .bind(IdempotencyStatus::Failed)
-        .bind(scoped_key)
-        .execute(&state.db)
-        .await
+    if let Err(err) = sqlx::query!(
+        "UPDATE idempotency_keys SET status = $1 WHERE key = $2",
+        IdempotencyStatus::Failed as IdempotencyStatus,
+        scoped_key,
+    )
+    .execute(&state.db)
+    .await
     {
         tracing::warn!(
             error = %err,

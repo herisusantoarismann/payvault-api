@@ -31,11 +31,11 @@ pub async fn delete_user(
 )> {
     let mut tx = state.db.begin().await?;
 
-    let balance: Option<i64> = sqlx::query_scalar(
+    let balance = sqlx::query_scalar!(
         "SELECT cached_balance FROM accounts WHERE user_id = $1 AND account_type = $2 FOR UPDATE",
+        auth.user_id,
+        AccountType::UserWallet as AccountType,
     )
-    .bind(auth.user_id)
-    .bind(AccountType::UserWallet)
     .fetch_optional(&mut *tx)
     .await?;
 
@@ -46,7 +46,7 @@ pub async fn delete_user(
         ));
     };
 
-    let result = sqlx::query(
+    let result = sqlx::query!(
         r#"
         UPDATE users
         SET
@@ -55,8 +55,8 @@ pub async fn delete_user(
         WHERE id = $1
         AND deleted_at IS NULL
     "#,
+        auth.user_id,
     )
-    .bind(auth.user_id)
     .execute(&mut *tx)
     .await?;
 

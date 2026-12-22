@@ -55,7 +55,7 @@ pub async fn restore_order_stock(
     tx: &mut Transaction<'_, Postgres>,
     order_id: Uuid,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(
+    sqlx::query!(
         r#"
             UPDATE products p
             SET stock = p.stock + oi.qty,
@@ -69,8 +69,8 @@ pub async fn restore_order_stock(
             ) oi
             WHERE p.id = oi.product_id
         "#,
+        order_id,
     )
-    .bind(order_id)
     .execute(&mut **tx)
     .await?;
 

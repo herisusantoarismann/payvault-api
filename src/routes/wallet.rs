@@ -6,7 +6,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::{FromRow, PgPool};
+use sqlx::PgPool;
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
@@ -33,19 +33,17 @@ pub struct WalletQuery {
     pub limit: Option<i64>,
 }
 
-#[derive(FromRow)]
 struct WalletAccountRow {
     id: Uuid,
     cached_balance: i64,
 }
 
-#[derive(FromRow)]
 struct AccountOwnerRow {
     id: Uuid,
     user_id: Uuid,
 }
 
-#[derive(Serialize, ToSchema, FromRow)]
+#[derive(Serialize, ToSchema)]
 pub struct LedgerEntryItem {
     id: i64,
     transaction_id: Uuid,
@@ -95,33 +93,41 @@ pub async fn wallet(
         None => (None, None),
     };
 
-    let account = sqlx::query_as::<_, WalletAccountRow>(
+    let account = sqlx::query_as!(
+        WalletAccountRow,
         r#"
             SELECT id, cached_balance
             FROM accounts
             WHERE user_id = $1 AND account_type = $2
         "#,
+        auth.user_id,
+        AccountType::UserWallet as AccountType,
     )
-    .bind(auth.user_id)
-    .bind(AccountType::UserWallet)
     .fetch_optional(&state.db)
     .await?
     .ok_or_else(|| AppError::NotFound("Wallet not found".into()))?;
 
-    let mut entries = sqlx::query_as::<_, LedgerEntryItem>(
+    let mut entries = sqlx::query_as!(
+        LedgerEntryItem,
         r#"
-            SELECT id, transaction_id, amount, entry_type, reference_id, created_at
+            SELECT
+                id,
+                transaction_id,
+                amount,
+                entry_type AS "entry_type: EntryType",
+                reference_id,
+                created_at
             FROM ledger_entries
             WHERE account_id = $1
               AND ($2::timestamptz IS NULL OR (created_at, id) < ($2, $3))
             ORDER BY created_at DESC, id DESC
             LIMIT $4
         "#,
+        account.id,
+        cursor_ts,
+        cursor_id,
+        limit + 1,
     )
-    .bind(account.id)
-    .bind(cursor_ts)
-    .bind(cursor_id)
-    .bind(limit + 1)
     .fetch_all(&state.db)
     .await?;
 
@@ -168,18 +174,19 @@ async fn execute_transfer_tx(
 ) -> AppResult<(StatusCode, Json<ApiResponse<TransferResponse>>)> {
     let mut tx = db.begin().await?;
 
-    let accounts = sqlx::query_as::<_, AccountOwnerRow>(
+    let accounts = sqlx::query_as!(
+        AccountOwnerRow,
         r#"
-            SELECT a.id, a.user_id
+            SELECT a.id, a.user_id AS "user_id!"
             FROM accounts a
             JOIN users u ON u.id = a.user_id
             WHERE a.user_id = ANY($1)
               AND a.account_type = $2
               AND u.deleted_at IS NULL
         "#,
+        &[sender_user_id, recipient_user_id][..],
+        AccountType::UserWallet as AccountType,
     )
-    .bind(&[sender_user_id, recipient_user_id][..])
-    .bind(AccountType::UserWallet)
     .fetch_all(&mut *tx)
     .await?;
 
@@ -194,7 +201,7 @@ async fn execute_transfer_tx(
         .map(|a| a.id)
         .ok_or_else(|| AppError::NotFound("Recipient wallet not found".into()))?;
 
-    let _ = sqlx::query(
+    let _ = sqlx::query!(
         r#"
             SELECT id
             FROM accounts
@@ -202,54 +209,54 @@ async fn execute_transfer_tx(
             ORDER BY id ASC
             FOR UPDATE
         "#,
+        &[from_account_id, to_account_id][..],
     )
-    .bind(&[from_account_id, to_account_id][..])
     .fetch_all(&mut *tx)
     .await?;
 
-    let balance_after: i64 = sqlx::query_scalar(
+    let balance_after = sqlx::query_scalar!(
         r#"
             UPDATE accounts
             SET cached_balance = cached_balance - $1
             WHERE id = $2 AND cached_balance >= $1
             RETURNING cached_balance
         "#,
+        amount,
+        from_account_id,
     )
-    .bind(amount)
-    .bind(from_account_id)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| AppError::BadRequest("Insufficient wallet balance".into()))?;
 
-    sqlx::query(
+    sqlx::query!(
         r#"
             UPDATE accounts
             SET cached_balance = cached_balance + $1
             WHERE id = $2
         "#,
+        amount,
+        to_account_id,
     )
-    .bind(amount)
-    .bind(to_account_id)
     .execute(&mut *tx)
     .await?;
 
     let transaction_id = Uuid::new_v4();
     let reference_id = idem_key.to_string();
-    sqlx::query(
+    sqlx::query!(
         r#"
             INSERT INTO ledger_entries (transaction_id, account_id, amount, entry_type, reference_id)
             VALUES
-                ($1, $2, -$4, $5, $7),
-                ($1, $3, $4, $6, $7)
+                ($1, $2, -$4::bigint, $5, $7),
+                ($1, $3, $4::bigint, $6, $7)
         "#,
+        transaction_id,
+        from_account_id,
+        to_account_id,
+        amount,
+        EntryType::TransferOut as EntryType,
+        EntryType::TransferIn as EntryType,
+        reference_id,
     )
-    .bind(transaction_id)
-    .bind(from_account_id)
-    .bind(to_account_id)
-    .bind(amount)
-    .bind(EntryType::TransferOut)
-    .bind(EntryType::TransferIn)
-    .bind(reference_id)
     .execute(&mut *tx)
     .await?;
 
