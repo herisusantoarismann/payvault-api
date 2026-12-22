@@ -88,6 +88,12 @@ pub async fn get_products(
         .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty());
 
+    if matches!(normalized_q.as_deref(), Some(q) if q.chars().count() > 100) {
+        return Err(AppError::BadRequest(
+            "Search query must be at most 100 characters".into(),
+        ));
+    }
+
     let cursor = params.cursor.unwrap_or(0).max(0);
     let limit = params.limit.unwrap_or(20).clamp(1, 100);
 

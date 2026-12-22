@@ -11,6 +11,24 @@ use crate::{
     response::{ApiResponse, ErrorResponse, MessageResponse},
 };
 
+const ROTATE_REFRESH_LUA: &str = r#"
+    local key = KEYS[1]
+    local expected = ARGV[1]
+    local replacement = ARGV[2]
+    local ttl = tonumber(ARGV[3])
+
+    local current = redis.call('GET', key)
+    if not current then
+        return 'NOT_FOUND'
+    end
+    if current ~= expected then
+        redis.call('DEL', key)
+        return 'REUSED'
+    end
+    redis.call('SET', key, replacement, 'EX', ttl)
+    return 'OK'
+"#;
+
 #[utoipa::path(
     post,
     path = "/api/auth/refresh",
@@ -41,20 +59,6 @@ pub async fn refresh_token(
 
     let redis_key = format!("refresh_family:{}", token_data.claims.family_id);
     let mut redis_conn = state.redis.clone();
-    let stored_jti: Option<String> = redis_conn.get(&redis_key).await?;
-
-    match stored_jti {
-        Some(jti) if jti == token_data.claims.jti.to_string() => {}
-        Some(_) => {
-            let _: () = redis_conn.del(&redis_key).await.unwrap_or(());
-            return Err(AppError::Unauthorized("Invalid refresh token".into()));
-        }
-        None => {
-            return Err(AppError::Unauthorized(
-                "Session not found or expired, please log in again".into(),
-            ));
-        }
-    }
 
     let user_active = sqlx::query("SELECT 1 FROM users WHERE id = $1 AND deleted_at IS NULL")
         .bind(token_data.claims.sub)
@@ -70,6 +74,29 @@ pub async fn refresh_token(
 
     let now = Utc::now().timestamp() as usize;
     let new_refresh_jti = Uuid::new_v4();
+
+    // Atomic compare-and-swap rotation in Redis prevents concurrent refresh replays.
+    let status: String = redis::Script::new(ROTATE_REFRESH_LUA)
+        .key(&redis_key)
+        .arg(token_data.claims.jti.to_string())
+        .arg(new_refresh_jti.to_string())
+        .arg(604_800i64)
+        .invoke_async(&mut redis_conn)
+        .await?;
+
+    match status.as_str() {
+        "OK" => {}
+        "REUSED" => {
+            return Err(AppError::Unauthorized(
+                "Refresh token reuse detected, session revoked".into(),
+            ));
+        }
+        _ => {
+            return Err(AppError::Unauthorized(
+                "Session not found or expired, please log in again".into(),
+            ));
+        }
+    }
 
     let access_token = encode(
         &Header::default(),
@@ -95,10 +122,6 @@ pub async fn refresh_token(
         &EncodingKey::from_secret(state.jwt_refresh_secret.as_bytes()),
     )
     .map_err(|e| AppError::Internal(e.to_string()))?;
-
-    let _: () = redis_conn
-        .set_ex(&redis_key, new_refresh_jti.to_string(), 604_800)
-        .await?;
 
     let headers = build_auth_cookies(&access_token, &new_refresh_token);
 

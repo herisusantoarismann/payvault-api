@@ -20,6 +20,10 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::{FromRow, PgPool};
 use std::collections::HashSet;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::Duration;
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -40,7 +44,7 @@ pub struct ProductCheckoutItem {
     #[schema(example = 17)]
     pub product_id: i32,
 
-    #[validate(range(min = 1, message = "Item quantity must be at least 1"))]
+    #[validate(range(min = 1, max = 1000, message = "Item quantity must be between 1 and 1000"))]
     #[schema(example = 2)]
     pub qty: i32,
 }
@@ -226,8 +230,13 @@ async fn create_order_tx1(
             ))
         })?;
 
-        let subtotal = product.price_idr * (item.qty as i64);
-        total_amount += subtotal;
+        let subtotal = product
+            .price_idr
+            .checked_mul(item.qty as i64)
+            .ok_or_else(|| AppError::BadRequest("Order subtotal overflow".into()))?;
+        total_amount = total_amount
+            .checked_add(subtotal)
+            .ok_or_else(|| AppError::BadRequest("Order total overflow".into()))?;
         checkout_items.push(ProductCheckoutItemResponse {
             id: product.id,
             name: product.name,
@@ -405,12 +414,19 @@ pub async fn checkout_products(
         };
     invalidate_products(&state.redis).await;
 
+    let request_dispatched = Arc::new(AtomicBool::new(false));
+    let definite_reject = Arc::new(AtomicBool::new(false));
+    let dispatched_ref = request_dispatched.clone();
+    let reject_ref = definite_reject.clone();
+
+    let http_client = state.http.clone();
+    let gw_url = state.payment_gateway_url.clone();
     let gateway_res: Result<MockChargeResponse, AppError> = state
         .gateway_cb
-        .call(|| async {
-            let resp = state
-                .http
-                .post(&state.payment_gateway_url)
+        .call(|| async move {
+            dispatched_ref.store(true, Ordering::SeqCst);
+            let resp = http_client
+                .post(&gw_url)
                 .json(&serde_json::json!({
                     "order_id": order_id,
                     "amount": total_amount,
@@ -418,11 +434,23 @@ pub async fn checkout_products(
                 .send()
                 .await
                 .map_err(|e| {
-                    tracing::warn!(error = %e, order_id = %order_id, "Payment gateway request failed");
+                    // Connection refused means nothing reached the gateway; timeout/reset is ambiguous.
+                    if e.is_connect() {
+                        reject_ref.store(true, Ordering::SeqCst);
+                    }
+                    tracing::warn!(error = %e, order_id = %order_id, is_timeout = e.is_timeout(), "Payment gateway request failed");
                     AppError::ServiceUnavailable(
                         "Payment gateway is currently unreachable, please try again shortly".into(),
                     )
                 })?;
+
+            if resp.status().is_client_error() {
+                reject_ref.store(true, Ordering::SeqCst);
+                tracing::warn!(status = %resp.status(), order_id = %order_id, "Payment gateway rejected checkout request (4xx)");
+                return Err(AppError::BadRequest(
+                    "Payment gateway rejected the checkout request".into(),
+                ));
+            }
 
             if !resp.status().is_success() {
                 tracing::warn!(status = %resp.status(), order_id = %order_id, "Payment gateway returned error status");
@@ -482,37 +510,51 @@ pub async fn checkout_products(
             return Ok((status_code, Json(envelope)).into_response());
         }
         Err(err) => {
-            let mut tx = state.db.begin().await?;
+            let can_compensate =
+                !request_dispatched.load(Ordering::SeqCst) || definite_reject.load(Ordering::SeqCst);
 
-            sqlx::query(
-                r#"
-                    UPDATE orders
-                    SET status = 'FAILED', version = version + 1, updated_at = NOW()
-                    WHERE id = $1 AND status = 'CREATING_PAYMENT'
-                "#,
-            )
-            .bind(&order_id)
-            .execute(&mut *tx)
-            .await?;
+            if can_compensate {
+                let mut tx = state.db.begin().await?;
 
-            for item in checkout_items {
                 sqlx::query(
                     r#"
-                        UPDATE products
-                        SET stock = stock + $1, version = version + 1, updated_at = NOW()
-                        WHERE id = $2
+                        UPDATE orders
+                        SET status = 'FAILED', version = version + 1, updated_at = NOW()
+                        WHERE id = $1 AND status = 'CREATING_PAYMENT'
                     "#,
                 )
-                .bind(&item.qty)
-                .bind(&item.id)
+                .bind(&order_id)
                 .execute(&mut *tx)
                 .await?;
+
+                for item in checkout_items {
+                    sqlx::query(
+                        r#"
+                            UPDATE products
+                            SET stock = stock + $1, version = version + 1, updated_at = NOW()
+                            WHERE id = $2
+                        "#,
+                    )
+                    .bind(&item.qty)
+                    .bind(&item.id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+
+                tx.commit().await?;
+
+                invalidate_products(&state.redis).await;
+                mark_idempotency_failed(&state, &scoped_idem_key).await;
+            } else {
+                // Ambiguous outcome (timeout / 5xx / malformed response after 200):
+                // Keep order in CREATING_PAYMENT and idempotency lock active so reconciliation
+                // checks the payment gateway before releasing stock.
+                tracing::warn!(
+                    order_id = %order_id,
+                    key = %scoped_idem_key,
+                    "Ambiguous gateway failure; leaving order in CREATING_PAYMENT for reconciliation"
+                );
             }
-
-            tx.commit().await?;
-
-            invalidate_products(&state.redis).await;
-            mark_idempotency_failed(&state, &scoped_idem_key).await;
 
             return Err(err);
         }

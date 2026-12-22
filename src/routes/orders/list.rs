@@ -209,7 +209,7 @@ pub async fn list_orders(
                 product_name: row.product_name,
                 qty: row.qty,
                 unit_price: row.unit_price,
-                subtotal_idr: (row.qty as i64) * row.unit_price,
+                subtotal_idr: (row.qty as i64).saturating_mul(row.unit_price),
             });
     }
 
