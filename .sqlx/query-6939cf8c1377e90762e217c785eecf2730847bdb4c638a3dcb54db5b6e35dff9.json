@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT status AS \"status: OrderStatus\"\n            FROM orders\n            WHERE id = $1 AND status IN ($2, $3)\n            FOR UPDATE SKIP LOCKED\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "status: OrderStatus",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "6939cf8c1377e90762e217c785eecf2730847bdb4c638a3dcb54db5b6e35dff9"
+}

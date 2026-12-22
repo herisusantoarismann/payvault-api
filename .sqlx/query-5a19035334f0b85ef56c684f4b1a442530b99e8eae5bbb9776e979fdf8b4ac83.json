@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                    UPDATE orders\n                    SET status = $1, version = version + 1, updated_at = NOW()\n                    WHERE id = $2\n                ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5a19035334f0b85ef56c684f4b1a442530b99e8eae5bbb9776e979fdf8b4ac83"
+}

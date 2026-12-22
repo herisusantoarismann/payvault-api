@@ -13,6 +13,8 @@ RUN mkdir -p src/bin \
 
 COPY src ./src
 COPY migrations ./migrations
+COPY .sqlx ./.sqlx
+ENV SQLX_OFFLINE=true
 RUN touch src/lib.rs src/bin/api.rs src/bin/worker.rs \
     && cargo build --release --bins
 

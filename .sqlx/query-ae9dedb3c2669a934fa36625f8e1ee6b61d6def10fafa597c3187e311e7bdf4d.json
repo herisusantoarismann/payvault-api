@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE idempotency_keys\n            SET status = $1\n            WHERE status = $2\n              AND order_id IS NULL\n              AND created_at < NOW() - INTERVAL '10 minutes'\n            RETURNING key\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "key",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "ae9dedb3c2669a934fa36625f8e1ee6b61d6def10fafa597c3187e311e7bdf4d"
+}

@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO order_items (order_id, product_id, qty, unit_price)\n            SELECT $1, v.product_id, v.qty, v.unit_price\n            FROM unnest($2::int[], $3::int[], $4::bigint[]) AS v(product_id, qty, unit_price)\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4Array",
+        "Int4Array",
+        "Int8Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a48b864e6f5e045ff276c546451b4ae38910cb65f608e3b79f903478169cd514"
+}

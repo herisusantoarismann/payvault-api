@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE orders\n            SET status = $1, payment_url = $2, version = version + 1, updated_at = NOW()\n            WHERE id = $3 AND status = $4\n            RETURNING status AS \"status: OrderStatus\"\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "status: OrderStatus",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "20f5d325ccfa0d5bfe601709df497cf240aa13fc301e92f3db7f7210a298d71c"
+}

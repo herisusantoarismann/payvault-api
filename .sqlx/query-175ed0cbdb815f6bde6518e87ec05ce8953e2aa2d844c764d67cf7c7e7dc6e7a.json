@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE users\n        SET\n            deleted_at = NOW(),\n            email = 'deleted_' || id::text || '@deleted.local'\n        WHERE id = $1\n        AND deleted_at IS NULL\n    ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "175ed0cbdb815f6bde6518e87ec05ce8953e2aa2d844c764d67cf7c7e7dc6e7a"
+}

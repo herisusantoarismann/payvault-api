@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE accounts\n            SET cached_balance = cached_balance - $1\n            WHERE id = $2 AND cached_balance >= $1\n            RETURNING cached_balance\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "cached_balance",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "4358f723391334af5528faffa7c9bf9813c36e9486a0929532a06318139b5f37"
+}

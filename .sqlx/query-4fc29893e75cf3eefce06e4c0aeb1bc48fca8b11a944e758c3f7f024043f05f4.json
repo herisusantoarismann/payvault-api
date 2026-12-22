@@ -1,0 +1,64 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT\n                id,\n                status AS \"status: OrderStatus\",\n                total_amount,\n                payment_url,\n                version,\n                created_at,\n                updated_at\n            FROM orders\n            WHERE user_id = $1\n                AND created_at <= $2\n                AND ($3::timestamptz IS NULL OR created_at >= $3)\n                AND ($4::timestamptz IS NULL OR created_at < $4)\n                AND ($5::timestamptz IS NULL OR (created_at, id) < ($5, $6))\n            ORDER BY created_at DESC, id DESC\n            LIMIT $7\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "status: OrderStatus",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "total_amount",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "payment_url",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "version",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 5,
+        "name": "created_at",
+        "type_info": "Timestamptz"
+      },
+      {
+        "ordinal": 6,
+        "name": "updated_at",
+        "type_info": "Timestamptz"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz",
+        "Timestamptz",
+        "Timestamptz",
+        "Timestamptz",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "4fc29893e75cf3eefce06e4c0aeb1bc48fca8b11a944e758c3f7f024043f05f4"
+}

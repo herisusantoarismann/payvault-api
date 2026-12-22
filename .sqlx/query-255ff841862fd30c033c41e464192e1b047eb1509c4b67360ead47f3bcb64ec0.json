@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                    INSERT INTO outbox_events (event_type, payload, queue_tier, status)\n                    VALUES ('SEND_RECEIPT', $1, $2, $3)\n                ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Jsonb",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "255ff841862fd30c033c41e464192e1b047eb1509c4b67360ead47f3bcb64ec0"
+}

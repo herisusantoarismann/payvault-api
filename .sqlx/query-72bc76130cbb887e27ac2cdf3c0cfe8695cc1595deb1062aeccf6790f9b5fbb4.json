@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT\n                payload_hash,\n                status AS \"status: IdempotencyStatus\",\n                response_code,\n                response_body\n            FROM idempotency_keys\n            WHERE key = $1 AND expires_at > NOW()\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "payload_hash",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "status: IdempotencyStatus",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "response_code",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 3,
+        "name": "response_body",
+        "type_info": "Jsonb"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "72bc76130cbb887e27ac2cdf3c0cfe8695cc1595deb1062aeccf6790f9b5fbb4"
+}

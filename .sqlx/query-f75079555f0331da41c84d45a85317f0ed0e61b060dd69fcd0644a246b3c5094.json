@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                            UPDATE outbox_events\n                            SET next_retry_at = NOW() + make_interval(secs => $1)\n                            WHERE id = $2 AND status = $3 AND attempts = $4\n                        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Float8",
+        "Uuid",
+        "Text",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f75079555f0331da41c84d45a85317f0ed0e61b060dd69fcd0644a246b3c5094"
+}

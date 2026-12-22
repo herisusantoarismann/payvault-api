@@ -1,0 +1,46 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT\n                oi.order_id,\n                oi.product_id,\n                p.name AS product_name,\n                oi.qty,\n                oi.unit_price\n            FROM order_items oi\n            JOIN products p ON p.id = oi.product_id\n            WHERE oi.order_id = ANY($1)\n            ORDER BY oi.order_id, oi.product_id ASC\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "order_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "product_id",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 2,
+        "name": "product_name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "qty",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 4,
+        "name": "unit_price",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "f9dc5cf9f62db2596b411cc4706f5d6079a3b71db340a01f914b21c94eb6a9b4"
+}

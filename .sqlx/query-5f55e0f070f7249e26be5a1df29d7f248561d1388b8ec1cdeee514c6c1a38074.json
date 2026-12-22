@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE ledger_audit_state\n            SET last_entry_id = $1,\n                running_sum = $2,\n                updated_at = NOW()\n            WHERE id = 1\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5f55e0f070f7249e26be5a1df29d7f248561d1388b8ec1cdeee514c6c1a38074"
+}

@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                        UPDATE outbox_events\n                        SET status = $1\n                        WHERE id = $2 AND status = $3 AND attempts = $4\n                    ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid",
+        "Text",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "416e6b715d7edac549d4715d39adaea7b92054636df9c5e282caf6ffea074d04"
+}

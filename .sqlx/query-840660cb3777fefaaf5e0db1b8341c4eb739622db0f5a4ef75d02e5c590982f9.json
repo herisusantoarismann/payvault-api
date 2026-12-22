@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT COUNT(*)::BIGINT AS \"count!\"\n            FROM (\n                SELECT transaction_id\n                FROM ledger_entries\n                WHERE transaction_id IN (\n                    SELECT DISTINCT transaction_id\n                    FROM ledger_entries\n                    WHERE id > $1 AND id <= $2\n                )\n                GROUP BY transaction_id\n                HAVING SUM(amount) <> 0\n            ) t\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "count!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "840660cb3777fefaaf5e0db1b8341c4eb739622db0f5a4ef75d02e5c590982f9"
+}

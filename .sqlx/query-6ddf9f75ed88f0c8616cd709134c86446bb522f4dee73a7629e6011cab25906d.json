@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            DELETE FROM outbox_events\n            WHERE status = $1\n              AND created_at < NOW() - INTERVAL '7 days'\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6ddf9f75ed88f0c8616cd709134c86446bb522f4dee73a7629e6011cab25906d"
+}

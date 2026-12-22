@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE products p\n            SET stock = p.stock - v.qty,\n                version = p.version + 1,\n                updated_at = NOW()\n            FROM unnest($1::int[], $2::int[]) AS v(id, qty)\n            WHERE p.id = v.id AND p.stock >= v.qty\n            RETURNING p.id, p.name, p.price_idr\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "price_idr",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4Array",
+        "Int4Array"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "3f50845debb7cf7bbbac702d961907164cc1414486dc45f1ac1a16cf6708a811"
+}

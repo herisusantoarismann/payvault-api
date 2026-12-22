@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT\n                COALESCE(MAX(id), $1)::BIGINT AS \"max_id!\",\n                COALESCE(SUM(amount), 0)::BIGINT AS \"delta_sum!\"\n            FROM ledger_entries\n            WHERE id > $1\n              AND created_at < NOW() - INTERVAL '5 seconds'\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "max_id!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "delta_sum!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "4662817e7853a5ad1fcd995baa38ea9eff0722986c70df417c490ffcac7048cd"
+}
