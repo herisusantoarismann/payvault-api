@@ -1,0 +1,530 @@
+use std::sync::{atomic::AtomicBool, Arc, LazyLock};
+use std::time::Duration;
+
+use payvault_api::{
+    build_app,
+    config::AppState,
+    infra::{cache::clear_l1_cache, circuit_breaker::CircuitBreaker, hmac::sign_hmac_sha256},
+};
+use reqwest::{header, Client};
+use serde_json::{json, Value};
+use sqlx::{postgres::PgPoolOptions, PgPool};
+use tokio::{net::TcpListener, sync::Mutex};
+use uuid::Uuid;
+
+static TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+const TEST_ACCESS_SECRET: &str = "integration-test-access-secret-min-32-chars";
+const TEST_REFRESH_SECRET: &str = "integration-test-refresh-secret-min-32-chars";
+const TEST_HMAC_SECRET: &str = "integration-test-webhook-hmac-secret";
+
+struct TestEnv {
+    base_url: String,
+    db: PgPool,
+    _server: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for TestEnv {
+    fn drop(&mut self) {
+        self._server.abort();
+    }
+}
+
+async fn setup() -> TestEnv {
+    dotenvy::dotenv().ok();
+
+    let database_url = std::env::var("DATABASE_TEST_URL")
+        .unwrap_or_else(|_| "postgres://payvault:payvault_dev_password@127.0.0.1:5433/payvault_test".to_string());
+    let redis_url = std::env::var("REDIS_TEST_URL")
+        .unwrap_or_else(|_| "redis://127.0.0.1:6379/1".to_string());
+
+    let db = PgPoolOptions::new()
+        .max_connections(25)
+        .connect(&database_url)
+        .await
+        .expect("connect to payvault_test");
+
+    sqlx::query(
+        "TRUNCATE order_items, orders, idempotency_keys, outbox_events, ledger_entries, accounts, products, users RESTART IDENTITY CASCADE",
+    )
+    .execute(&db)
+    .await
+    .expect("truncate test tables");
+
+    let redis_client = redis::Client::open(redis_url.as_str()).expect("open redis test client");
+    let mut redis = redis::aio::ConnectionManager::new(redis_client)
+        .await
+        .expect("connect to redis test db");
+    let _: () = redis::cmd("FLUSHDB")
+        .query_async(&mut redis)
+        .await
+        .expect("flush test redis db");
+    clear_l1_cache();
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("read local addr");
+    let base_url = format!("http://{addr}");
+
+    let state = AppState {
+        db: db.clone(),
+        redis,
+        redis_url,
+        is_shutting_down: Arc::new(AtomicBool::new(false)),
+        jwt_access_secret: TEST_ACCESS_SECRET.to_string(),
+        jwt_refresh_secret: TEST_REFRESH_SECRET.to_string(),
+        webhook_hmac_secret: TEST_HMAC_SECRET.to_string(),
+        http: Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("build reqwest client"),
+        payment_gateway_url: format!("{base_url}/mock/gateway/charge"),
+        payment_gateway_status_url: format!("{base_url}/mock/gateway/status"),
+        allowed_origin: "http://localhost:3000".to_string(),
+        gateway_cb: CircuitBreaker::new("payment_gateway", 5, Duration::from_secs(30)),
+    };
+
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_app(state)).await;
+    });
+
+    TestEnv {
+        base_url,
+        db,
+        _server: server,
+    }
+}
+
+async fn register_and_login(
+    client: &Client,
+    base_url: &str,
+    email: &str,
+    password: &str,
+) -> (Uuid, Uuid, String) {
+    let reg = client
+        .post(format!("{base_url}/api/auth/register"))
+        .json(&json!({ "email": email, "password": password }))
+        .send()
+        .await
+        .expect("register request");
+    assert_eq!(reg.status().as_u16(), 201);
+    let reg_json: Value = reg.json().await.expect("register json");
+    let user_id = Uuid::parse_str(reg_json["data"]["id"].as_str().unwrap()).unwrap();
+    let account_id = Uuid::parse_str(reg_json["data"]["account"]["id"].as_str().unwrap()).unwrap();
+
+    let login = client
+        .post(format!("{base_url}/api/auth/login"))
+        .json(&json!({ "email": email, "password": password }))
+        .send()
+        .await
+        .expect("login request");
+    assert_eq!(login.status().as_u16(), 200);
+
+    let cookie_header = login
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter_map(|s| s.split(';').next())
+        .collect::<Vec<_>>()
+        .join("; ");
+
+    (user_id, account_id, cookie_header)
+}
+
+#[tokio::test]
+async fn checkout_concurrency_prevents_overselling() {
+    let _guard = TEST_LOCK.lock().await;
+    let env = setup().await;
+    let client = Client::new();
+
+    sqlx::query("INSERT INTO products (name, price_idr, stock) VALUES ('Limited GPU', 100000, 2)")
+        .execute(&env.db)
+        .await
+        .unwrap();
+
+    let (_uid, _aid, cookie) =
+        register_and_login(&client, &env.base_url, "race@test.local", "StrongPass123!").await;
+
+    let mut handles = Vec::new();
+    for _ in 0..20 {
+        let c = client.clone();
+        let url = format!("{}/api/checkout", env.base_url);
+        let ck = cookie.clone();
+        handles.push(tokio::spawn(async move {
+            c.post(url)
+                .header(header::COOKIE, ck)
+                .header("Idempotency-Key", Uuid::new_v4().to_string())
+                .json(&json!({
+                    "items": [{ "productId": 1, "qty": 1 }],
+                    "expectedTotal": 100000
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        }));
+    }
+
+    let mut statuses = Vec::new();
+    for h in handles {
+        statuses.push(h.await.unwrap());
+    }
+
+    let ok_count = statuses.iter().filter(|&&s| s == 201).count();
+    let bad_count = statuses.iter().filter(|&&s| s == 400).count();
+    let final_stock: i32 = sqlx::query_scalar("SELECT stock FROM products WHERE id = 1")
+        .fetch_one(&env.db)
+        .await
+        .unwrap();
+
+    assert_eq!(ok_count, 2, "statuses: {statuses:?}");
+    assert_eq!(bad_count, 18, "statuses: {statuses:?}");
+    assert_eq!(final_stock, 0);
+}
+
+#[tokio::test]
+async fn checkout_reverse_order_causes_zero_deadlocks() {
+    let _guard = TEST_LOCK.lock().await;
+    let env = setup().await;
+    let client = Client::new();
+
+    sqlx::query(
+        "INSERT INTO products (name, price_idr, stock) VALUES ('Item A', 10000, 50), ('Item B', 20000, 50)",
+    )
+    .execute(&env.db)
+    .await
+    .unwrap();
+
+    let (_uid, _aid, cookie) =
+        register_and_login(&client, &env.base_url, "dl@test.local", "StrongPass123!").await;
+
+    let mut handles = Vec::new();
+    for i in 0..20 {
+        let c = client.clone();
+        let url = format!("{}/api/checkout", env.base_url);
+        let ck = cookie.clone();
+        let items = if i % 2 == 0 {
+            json!([{ "productId": 1, "qty": 1 }, { "productId": 2, "qty": 1 }])
+        } else {
+            json!([{ "productId": 2, "qty": 1 }, { "productId": 1, "qty": 1 }])
+        };
+        handles.push(tokio::spawn(async move {
+            c.post(url)
+                .header(header::COOKIE, ck)
+                .header("Idempotency-Key", Uuid::new_v4().to_string())
+                .json(&json!({ "items": items, "expectedTotal": 30000 }))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        }));
+    }
+
+    for h in handles {
+        assert_eq!(h.await.unwrap(), 201);
+    }
+}
+
+#[tokio::test]
+async fn checkout_idempotency_replay_and_422_on_different_payload() {
+    let _guard = TEST_LOCK.lock().await;
+    let env = setup().await;
+    let client = Client::new();
+
+    sqlx::query("INSERT INTO products (name, price_idr, stock) VALUES ('Mouse', 50000, 10)")
+        .execute(&env.db)
+        .await
+        .unwrap();
+
+    let (_uid, _aid, cookie) =
+        register_and_login(&client, &env.base_url, "idem@test.local", "StrongPass123!").await;
+
+    let key = Uuid::new_v4().to_string();
+    let payload = json!({
+        "items": [{ "productId": 1, "qty": 1 }],
+        "expectedTotal": 50000
+    });
+
+    let r1 = client
+        .post(format!("{}/api/checkout", env.base_url))
+        .header(header::COOKIE, &cookie)
+        .header("Idempotency-Key", &key)
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status().as_u16(), 201);
+    let b1: Value = r1.json().await.unwrap();
+
+    let r2 = client
+        .post(format!("{}/api/checkout", env.base_url))
+        .header(header::COOKIE, &cookie)
+        .header("Idempotency-Key", &key)
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status().as_u16(), 201);
+    let b2: Value = r2.json().await.unwrap();
+    assert_eq!(b1["data"]["id"], b2["data"]["id"]);
+
+    let r3 = client
+        .post(format!("{}/api/checkout", env.base_url))
+        .header(header::COOKIE, &cookie)
+        .header("Idempotency-Key", &key)
+        .json(&json!({
+            "items": [{ "productId": 1, "qty": 2 }],
+            "expectedTotal": 100000
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r3.status().as_u16(), 422);
+}
+
+#[tokio::test]
+async fn anti_idor_on_orders_cancel_stream_and_wallet() {
+    let _guard = TEST_LOCK.lock().await;
+    let env = setup().await;
+    let client = Client::new();
+
+    sqlx::query("INSERT INTO products (name, price_idr, stock) VALUES ('Keyboard', 250000, 10)")
+        .execute(&env.db)
+        .await
+        .unwrap();
+
+    let (_uid_a, _aid_a, cookie_a) =
+        register_and_login(&client, &env.base_url, "alice@test.local", "StrongPass123!").await;
+    let (_uid_b, _aid_b, cookie_b) =
+        register_and_login(&client, &env.base_url, "bob@test.local", "StrongPass123!").await;
+
+    let co = client
+        .post(format!("{}/api/checkout", env.base_url))
+        .header(header::COOKIE, &cookie_a)
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({
+            "items": [{ "productId": 1, "qty": 1 }],
+            "expectedTotal": 250000
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(co.status().as_u16(), 201);
+    let co_json: Value = co.json().await.unwrap();
+    let order_id = co_json["data"]["id"].as_str().unwrap();
+
+    let bob_orders: Value = client
+        .get(format!("{}/api/orders", env.base_url))
+        .header(header::COOKIE, &cookie_b)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bob_orders["data"]["items"].as_array().unwrap().len(), 0);
+
+    let bob_cancel = client
+        .post(format!("{}/api/orders/{order_id}/cancel", env.base_url))
+        .header(header::COOKIE, &cookie_b)
+        .header(header::IF_MATCH, "2")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_cancel.status().as_u16(), 404);
+
+    let bob_stream = client
+        .get(format!("{}/api/orders/{order_id}/stream", env.base_url))
+        .header(header::COOKIE, &cookie_b)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_stream.status().as_u16(), 404);
+
+    let bob_wallet: Value = client
+        .get(format!("{}/api/wallet", env.base_url))
+        .header(header::COOKIE, &cookie_b)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bob_wallet["data"]["balance"].as_i64().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn webhook_rejects_fake_hmac_and_records_outbox_on_paid() {
+    let _guard = TEST_LOCK.lock().await;
+    let env = setup().await;
+    let client = Client::new();
+
+    sqlx::query("INSERT INTO products (name, price_idr, stock) VALUES ('Monitor', 1500000, 5)")
+        .execute(&env.db)
+        .await
+        .unwrap();
+
+    let (_uid, _aid, cookie) =
+        register_and_login(&client, &env.base_url, "wh@test.local", "StrongPass123!").await;
+
+    let co: Value = client
+        .post(format!("{}/api/checkout", env.base_url))
+        .header(header::COOKIE, &cookie)
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({
+            "items": [{ "productId": 1, "qty": 1 }],
+            "expectedTotal": 1500000
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let order_id = co["data"]["id"].as_str().unwrap();
+
+    let raw = serde_json::to_vec(&json!({
+        "order_id": order_id,
+        "event": "PAID",
+        "amount": 1500000
+    }))
+    .unwrap();
+
+    let fake_res = client
+        .post(format!("{}/api/webhooks/payment", env.base_url))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("X-Signature", "0000deadbeef")
+        .body(raw.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fake_res.status().as_u16(), 401);
+
+    let sig = sign_hmac_sha256(TEST_HMAC_SECRET.as_bytes(), &raw);
+    let ok_res = client
+        .post(format!("{}/api/webhooks/payment", env.base_url))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("X-Signature", &sig)
+        .body(raw.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_res.status().as_u16(), 200);
+
+    let replay_res = client
+        .post(format!("{}/api/webhooks/payment", env.base_url))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("X-Signature", &sig)
+        .body(raw)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay_res.status().as_u16(), 200);
+
+    let outbox_count: i64 = sqlx::query_scalar("SELECT COUNT(*)::BIGINT FROM outbox_events")
+        .fetch_one(&env.db)
+        .await
+        .unwrap();
+    let order_status: String = sqlx::query_scalar("SELECT status FROM orders WHERE id = $1")
+        .bind(Uuid::parse_str(order_id).unwrap())
+        .fetch_one(&env.db)
+        .await
+        .unwrap();
+    assert_eq!(order_status, "PAID");
+    assert_eq!(outbox_count, 1);
+}
+
+#[tokio::test]
+async fn wallet_transfer_keeps_ledger_sum_zero_and_prevents_deadlock() {
+    let _guard = TEST_LOCK.lock().await;
+    let env = setup().await;
+    let client = Client::new();
+
+    let (uid_a, acc_a, cookie_a) =
+        register_and_login(&client, &env.base_url, "wa@test.local", "StrongPass123!").await;
+    let (uid_b, acc_b, cookie_b) =
+        register_and_login(&client, &env.base_url, "wb@test.local", "StrongPass123!").await;
+
+    let sys_acc: Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts (user_id, account_type, cached_balance) VALUES (NULL, 'SYSTEM_CLEARING', -200000) RETURNING id",
+    )
+    .fetch_one(&env.db)
+    .await
+    .unwrap();
+
+    for (acc, ref_id) in [(acc_a, "seed-a"), (acc_b, "seed-b")] {
+        let tx_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO ledger_entries (transaction_id, account_id, amount, entry_type, reference_id) VALUES ($1, $2, -100000, 'TOPUP_OUT', $4), ($1, $3, 100000, 'TOPUP_IN', $4)",
+        )
+        .bind(tx_id)
+        .bind(sys_acc)
+        .bind(acc)
+        .bind(ref_id)
+        .execute(&env.db)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE accounts SET cached_balance = cached_balance + 100000 WHERE id = $1")
+            .bind(acc)
+            .execute(&env.db)
+            .await
+            .unwrap();
+    }
+
+    let mut handles = Vec::new();
+    for i in 0..20 {
+        let c = client.clone();
+        let url = format!("{}/api/wallet/transfer", env.base_url);
+        let (ck, to_uid) = if i % 2 == 0 {
+            (cookie_a.clone(), uid_b)
+        } else {
+            (cookie_b.clone(), uid_a)
+        };
+        handles.push(tokio::spawn(async move {
+            c.post(url)
+                .header(header::COOKIE, ck)
+                .header("Idempotency-Key", Uuid::new_v4().to_string())
+                .json(&json!({ "to_user_id": to_uid, "amount": 1000 }))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        }));
+    }
+
+    for h in handles {
+        assert_eq!(h.await.unwrap(), 200);
+    }
+
+    let total_sum: i64 =
+        sqlx::query_scalar("SELECT COALESCE(SUM(amount), 0)::BIGINT FROM ledger_entries")
+            .fetch_one(&env.db)
+            .await
+            .unwrap();
+    let unbalanced_tx: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::BIGINT FROM (SELECT transaction_id FROM ledger_entries GROUP BY transaction_id HAVING SUM(amount) <> 0) t",
+    )
+    .fetch_one(&env.db)
+    .await
+    .unwrap();
+    let bal_a: i64 = sqlx::query_scalar("SELECT cached_balance FROM accounts WHERE id = $1")
+        .bind(acc_a)
+        .fetch_one(&env.db)
+        .await
+        .unwrap();
+    let bal_b: i64 = sqlx::query_scalar("SELECT cached_balance FROM accounts WHERE id = $1")
+        .bind(acc_b)
+        .fetch_one(&env.db)
+        .await
+        .unwrap();
+
+    assert_eq!(total_sum, 0);
+    assert_eq!(unbalanced_tx, 0);
+    assert_eq!(bal_a, 100000);
+    assert_eq!(bal_b, 100000);
+}
