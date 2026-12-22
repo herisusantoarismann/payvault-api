@@ -12,7 +12,10 @@ use payvault_api::{
 use reqwest::{header, Client};
 use serde_json::{json, Value};
 use sqlx::{postgres::PgPoolOptions, PgPool};
-use tokio::{net::TcpListener, sync::Mutex};
+use tokio::{
+    net::TcpListener,
+    sync::{Mutex, Notify},
+};
 use uuid::Uuid;
 
 static TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
@@ -34,6 +37,11 @@ impl Drop for TestEnv {
 }
 
 async fn setup() -> TestEnv {
+    setup_with_gateway(None).await
+}
+
+/// Like [`setup`], but sends checkout charges to `gateway_charge_url` instead of the built-in mock.
+async fn setup_with_gateway(gateway_charge_url: Option<String>) -> TestEnv {
     dotenvy::dotenv().ok();
 
     let database_url = std::env::var("DATABASE_TEST_URL")
@@ -82,7 +90,8 @@ async fn setup() -> TestEnv {
             .timeout(Duration::from_secs(5))
             .build()
             .expect("build reqwest client"),
-        payment_gateway_url: format!("{base_url}/mock/gateway/charge"),
+        payment_gateway_url: gateway_charge_url
+            .unwrap_or_else(|| format!("{base_url}/mock/gateway/charge")),
         payment_gateway_status_url: format!("{base_url}/mock/gateway/status"),
         allowed_origin: "http://localhost:3000".to_string(),
         enable_mock_gateway: true,
@@ -532,4 +541,191 @@ async fn wallet_transfer_keeps_ledger_sum_zero_and_prevents_deadlock() {
     assert_eq!(unbalanced_tx, 0);
     assert_eq!(bal_a, 100000);
     assert_eq!(bal_b, 100000);
+}
+
+/// Starts a fake payment gateway that waits for `release` (if given) and then answers `status`.
+async fn spawn_fake_gateway(status: u16, release: Option<Arc<Notify>>) -> String {
+    let app = axum::Router::new().route(
+        "/charge",
+        axum::routing::post(move || {
+            let release = release.clone();
+            async move {
+                if let Some(release) = release {
+                    release.notified().await;
+                }
+                axum::http::StatusCode::from_u16(status).unwrap()
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}/charge")
+}
+
+async fn send_signed_webhook(client: &Client, base_url: &str, body: Value) -> u16 {
+    let raw = serde_json::to_vec(&body).unwrap();
+    let sig = sign_hmac_sha256(TEST_HMAC_SECRET.as_bytes(), &raw);
+    client
+        .post(format!("{base_url}/api/webhooks/payment"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("X-Signature", sig)
+        .body(raw)
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+#[tokio::test]
+async fn webhook_failed_during_checkout_does_not_double_restore_stock() {
+    let _guard = TEST_LOCK.lock().await;
+    // Gateway holds the charge request open, then rejects it with a definite 4xx.
+    let release = Arc::new(Notify::new());
+    let gateway_url = spawn_fake_gateway(400, Some(release.clone())).await;
+    let env = setup_with_gateway(Some(gateway_url)).await;
+    let client = Client::new();
+
+    sqlx::query("INSERT INTO products (name, price_idr, stock) VALUES ('Headset', 1000, 5)")
+        .execute(&env.db)
+        .await
+        .unwrap();
+
+    let (_uid, _aid, cookie) =
+        register_and_login(&client, &env.base_url, "double@test.local", "StrongPass123!").await;
+
+    let checkout = {
+        let c = client.clone();
+        let url = format!("{}/api/checkout", env.base_url);
+        tokio::spawn(async move {
+            c.post(url)
+                .header(header::COOKIE, cookie)
+                .header("Idempotency-Key", Uuid::new_v4().to_string())
+                .json(&json!({
+                    "items": [{ "productId": 1, "qty": 2 }],
+                    "expectedTotal": 2000
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        })
+    };
+
+    // Wait until Tx #1 committed the order (stock reserved, still CREATING_PAYMENT).
+    let mut order_id = None;
+    for _ in 0..100 {
+        order_id = sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM orders WHERE status = 'CREATING_PAYMENT'",
+        )
+        .fetch_optional(&env.db)
+        .await
+        .unwrap();
+        if order_id.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let order_id = order_id.expect("checkout should create a CREATING_PAYMENT order");
+
+    // The gateway's FAILED webhook arrives before the checkout request sees the 4xx.
+    let wh = send_signed_webhook(
+        &client,
+        &env.base_url,
+        json!({ "order_id": order_id, "event": "FAILED", "amount": 2000 }),
+    )
+    .await;
+    assert_eq!(wh, 200);
+
+    release.notify_one();
+    assert_eq!(checkout.await.unwrap(), 400);
+
+    let stock: i32 = sqlx::query_scalar("SELECT stock FROM products WHERE id = 1")
+        .fetch_one(&env.db)
+        .await
+        .unwrap();
+    assert_eq!(stock, 5, "stock must be restored exactly once");
+
+    let order_status: String = sqlx::query_scalar("SELECT status FROM orders WHERE id = $1")
+        .bind(order_id)
+        .fetch_one(&env.db)
+        .await
+        .unwrap();
+    assert_eq!(order_status, "FAILED");
+
+    let idem_status: String =
+        sqlx::query_scalar("SELECT status FROM idempotency_keys WHERE order_id = $1")
+            .bind(order_id)
+            .fetch_one(&env.db)
+            .await
+            .unwrap();
+    assert_eq!(idem_status, "FAILED");
+}
+
+#[tokio::test]
+async fn webhook_paid_resolves_idempotency_key_after_ambiguous_checkout() {
+    let _guard = TEST_LOCK.lock().await;
+    // 503 is ambiguous: the order stays CREATING_PAYMENT and the key stays PROCESSING.
+    let gateway_url = spawn_fake_gateway(503, None).await;
+    let env = setup_with_gateway(Some(gateway_url)).await;
+    let client = Client::new();
+
+    sqlx::query("INSERT INTO products (name, price_idr, stock) VALUES ('Webcam', 75000, 3)")
+        .execute(&env.db)
+        .await
+        .unwrap();
+
+    let (_uid, _aid, cookie) =
+        register_and_login(&client, &env.base_url, "ambig@test.local", "StrongPass123!").await;
+
+    let key = Uuid::new_v4().to_string();
+    let payload = json!({
+        "items": [{ "productId": 1, "qty": 1 }],
+        "expectedTotal": 75000
+    });
+    let send_checkout = || {
+        client
+            .post(format!("{}/api/checkout", env.base_url))
+            .header(header::COOKIE, &cookie)
+            .header("Idempotency-Key", &key)
+            .json(&payload)
+            .send()
+    };
+
+    assert_eq!(send_checkout().await.unwrap().status().as_u16(), 503);
+
+    let order_id: Uuid = sqlx::query_scalar("SELECT id FROM orders WHERE status = 'CREATING_PAYMENT'")
+        .fetch_one(&env.db)
+        .await
+        .unwrap();
+
+    // Before the webhook, a retry is correctly told the checkout is still processing.
+    assert_eq!(send_checkout().await.unwrap().status().as_u16(), 409);
+
+    let wh = send_signed_webhook(
+        &client,
+        &env.base_url,
+        json!({ "order_id": order_id, "event": "PAID", "amount": 75000 }),
+    )
+    .await;
+    assert_eq!(wh, 200);
+
+    let idem_status: String =
+        sqlx::query_scalar("SELECT status FROM idempotency_keys WHERE order_id = $1")
+            .bind(order_id)
+            .fetch_one(&env.db)
+            .await
+            .unwrap();
+    assert_eq!(idem_status, "COMPLETED");
+
+    // The same key now replays the paid order instead of returning 409 for 24 hours.
+    let replay = send_checkout().await.unwrap();
+    assert_eq!(replay.status().as_u16(), 200);
+    let body: Value = replay.json().await.unwrap();
+    assert_eq!(body["data"]["id"], json!(order_id));
+    assert_eq!(body["data"]["status"], "PAID");
 }
