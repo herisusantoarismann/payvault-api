@@ -1,13 +1,15 @@
+use std::net::SocketAddr;
 use std::sync::{atomic::AtomicBool, Arc, LazyLock};
 use std::time::Duration;
 
 use payvault_api::{
     build_app,
-    config::AppState,
+    config::{AppState, Config},
     infra::{
         cache::clear_l1_cache, circuit_breaker::CircuitBreaker, hmac::sign_hmac_sha256,
         order_events::OrderEventHub,
     },
+    services::worker::reconcile_stale_orders,
 };
 use reqwest::{header, Client};
 use serde_json::{json, Value};
@@ -27,6 +29,7 @@ const TEST_HMAC_SECRET: &str = "integration-test-webhook-hmac-secret";
 struct TestEnv {
     base_url: String,
     db: PgPool,
+    state: AppState,
     _server: tokio::task::JoinHandle<()>,
 }
 
@@ -37,11 +40,17 @@ impl Drop for TestEnv {
 }
 
 async fn setup() -> TestEnv {
-    setup_with_gateway(None).await
+    setup_with_gateway_urls(None, None).await
 }
 
-/// Like [`setup`], but sends checkout charges to `gateway_charge_url` instead of the built-in mock.
 async fn setup_with_gateway(gateway_charge_url: Option<String>) -> TestEnv {
+    setup_with_gateway_urls(gateway_charge_url, None).await
+}
+
+async fn setup_with_gateway_urls(
+    gateway_charge_url: Option<String>,
+    gateway_status_url: Option<String>,
+) -> TestEnv {
     dotenvy::dotenv().ok();
 
     let database_url = std::env::var("DATABASE_TEST_URL").unwrap_or_else(|_| {
@@ -63,6 +72,11 @@ async fn setup_with_gateway(gateway_charge_url: Option<String>) -> TestEnv {
     .await
     .expect("truncate test tables");
 
+    sqlx::query("UPDATE ledger_audit_state SET last_entry_id = 0, running_sum = 0, updated_at = NOW() WHERE id = 1")
+        .execute(&db)
+        .await
+        .expect("reset ledger audit state");
+
     let redis_client = redis::Client::open(redis_url.as_str()).expect("open redis test client");
     let mut redis = redis::aio::ConnectionManager::new(redis_client)
         .await
@@ -79,34 +93,51 @@ async fn setup_with_gateway(gateway_charge_url: Option<String>) -> TestEnv {
     let addr = listener.local_addr().expect("read local addr");
     let base_url = format!("http://{addr}");
 
-    let state = AppState {
-        db: db.clone(),
-        redis,
+    let config = Config {
+        app_host: "127.0.0.1".to_string(),
+        app_port: addr.port(),
+        database_url,
         redis_url,
-        is_shutting_down: Arc::new(AtomicBool::new(false)),
+        db_max_connections: 25,
+        run_migrations: false,
         jwt_access_secret: TEST_ACCESS_SECRET.to_string(),
         jwt_refresh_secret: TEST_REFRESH_SECRET.to_string(),
         webhook_hmac_secret: TEST_HMAC_SECRET.to_string(),
+        payment_gateway_url: gateway_charge_url
+            .unwrap_or_else(|| format!("{base_url}/mock/gateway/charge")),
+        payment_gateway_status_url: gateway_status_url
+            .unwrap_or_else(|| format!("{base_url}/mock/gateway/status")),
+        allowed_origin: "http://localhost:3000".to_string(),
+        enable_mock_gateway: true,
+    };
+    config.validate().expect("valid test config");
+
+    let state = AppState {
+        config,
+        db: db.clone(),
+        redis,
+        is_shutting_down: Arc::new(AtomicBool::new(false)),
         http: Client::builder()
             .timeout(Duration::from_secs(5))
             .build()
             .expect("build reqwest client"),
-        payment_gateway_url: gateway_charge_url
-            .unwrap_or_else(|| format!("{base_url}/mock/gateway/charge")),
-        payment_gateway_status_url: format!("{base_url}/mock/gateway/status"),
-        allowed_origin: "http://localhost:3000".to_string(),
-        enable_mock_gateway: true,
         gateway_cb: CircuitBreaker::new("payment_gateway", 5, Duration::from_secs(30)),
         order_events: OrderEventHub::default(),
     };
 
+    let server_state = state.clone();
     let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, build_app(state)).await;
+        let _ = axum::serve(
+            listener,
+            build_app(server_state).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
     });
 
     TestEnv {
         base_url,
         db,
+        state,
         _server: server,
     }
 }
@@ -889,4 +920,126 @@ async fn cancel_order_enforces_if_match_and_restores_stock() {
         .await
         .unwrap();
     assert_eq!(final_stock, 5);
+}
+
+#[tokio::test]
+async fn reconcile_stale_orders_resolves_paid_and_missing_orders() {
+    let _guard = TEST_LOCK.lock().await;
+
+    let paid_order_id = Uuid::new_v4();
+    let missing_order_id = Uuid::new_v4();
+
+    let status_app = axum::Router::new().route(
+        "/status/{order_id}",
+        axum::routing::get({
+            move |axum::extract::Path(id): axum::extract::Path<Uuid>| async move {
+                if id == paid_order_id {
+                    (
+                        axum::http::StatusCode::OK,
+                        axum::Json(json!({ "order_id": id, "status": "PAID" })),
+                    )
+                } else {
+                    (
+                        axum::http::StatusCode::NOT_FOUND,
+                        axum::Json(json!({ "order_id": id, "status": "NOT_FOUND" })),
+                    )
+                }
+            }
+        }),
+    );
+    let status_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let status_addr = status_listener.local_addr().unwrap();
+    let status_server = tokio::spawn(async move {
+        let _ = axum::serve(status_listener, status_app).await;
+    });
+
+    let env = setup_with_gateway_urls(None, Some(format!("http://{status_addr}/status"))).await;
+    let client = Client::new();
+
+    sqlx::query("INSERT INTO products (name, price_idr, stock) VALUES ('SSD', 500000, 3)")
+        .execute(&env.db)
+        .await
+        .unwrap();
+
+    let (user_id, _aid, _cookie) = register_and_login(
+        &client,
+        &env.base_url,
+        "reconcile@test.local",
+        "StrongPass123!",
+    )
+    .await;
+
+    sqlx::query(
+        "INSERT INTO orders (id, user_id, total_amount, status, created_at) VALUES ($1, $2, 500000, 'CREATING_PAYMENT', NOW() - INTERVAL '20 minutes'), ($3, $2, 500000, 'CREATING_PAYMENT', NOW() - INTERVAL '20 minutes')",
+    )
+    .bind(paid_order_id)
+    .bind(user_id)
+    .bind(missing_order_id)
+    .execute(&env.db)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO order_items (order_id, product_id, qty, unit_price) VALUES ($1, 1, 1, 500000), ($2, 1, 1, 500000)",
+    )
+    .bind(paid_order_id)
+    .bind(missing_order_id)
+    .execute(&env.db)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO idempotency_keys (key, user_id, payload_hash, status, order_id) VALUES ('k-paid', $1, 'h1', 'PROCESSING', $2), ('k-miss', $1, 'h2', 'PROCESSING', $3)",
+    )
+    .bind(user_id)
+    .bind(paid_order_id)
+    .bind(missing_order_id)
+    .execute(&env.db)
+    .await
+    .unwrap();
+
+    let count = reconcile_stale_orders(&env.state).await.unwrap();
+    assert_eq!(count, 2);
+
+    let paid_status: String = sqlx::query_scalar("SELECT status FROM orders WHERE id = $1")
+        .bind(paid_order_id)
+        .fetch_one(&env.db)
+        .await
+        .unwrap();
+    let missing_status: String = sqlx::query_scalar("SELECT status FROM orders WHERE id = $1")
+        .bind(missing_order_id)
+        .fetch_one(&env.db)
+        .await
+        .unwrap();
+    assert_eq!(paid_status, "PAID");
+    assert_eq!(missing_status, "FAILED");
+
+    let stock_after: i32 = sqlx::query_scalar("SELECT stock FROM products WHERE id = 1")
+        .fetch_one(&env.db)
+        .await
+        .unwrap();
+    assert_eq!(stock_after, 4);
+
+    let k_paid: String =
+        sqlx::query_scalar("SELECT status FROM idempotency_keys WHERE key = 'k-paid'")
+            .fetch_one(&env.db)
+            .await
+            .unwrap();
+    let k_miss: String =
+        sqlx::query_scalar("SELECT status FROM idempotency_keys WHERE key = 'k-miss'")
+            .fetch_one(&env.db)
+            .await
+            .unwrap();
+    assert_eq!(k_paid, "COMPLETED");
+    assert_eq!(k_miss, "FAILED");
+
+    let outbox_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::BIGINT FROM outbox_events WHERE event_type = 'SEND_RECEIPT'",
+    )
+    .fetch_one(&env.db)
+    .await
+    .unwrap();
+    assert_eq!(outbox_count, 1);
+
+    status_server.abort();
 }

@@ -1,44 +1,48 @@
 # ADR 0003: Scaling Limits, Known Trade-offs, and 10x Roadmap
 
-- **Status:** Accepted
+- **Status:** Accepted (updated 2026-12-22)
 - **Date:** 2026-12-22
 
 ## Context
 
-PayVault is intentionally designed as a stateless modular monolith (`api`) plus a dedicated background process (`worker`) backed by PostgreSQL 16 and Redis 7. That architecture keeps operational complexity low and handles small-to-medium production traffic cleanly, while maintaining strong correctness guarantees (idempotency, double-entry ledger invariants, deadlock-free lock ordering, and safe gateway reconciliation).
+PayVault is designed as a stateless modular monolith (`api`) plus a dedicated background process (`worker`) backed by PostgreSQL 16 and Redis 7. That architecture keeps operational complexity low and handles small-to-medium production traffic cleanly, while maintaining strong correctness guarantees (idempotency, double-entry ledger invariants, deadlock-free lock ordering, and safe gateway reconciliation).
 
-This ADR documents what will break first at **10x traffic** and the concrete fixes planned when scale demands them.
+This ADR tracks which bottlenecks have already been mitigated, the trade-offs introduced by those mitigations, and what remains for **10x+ traffic**.
 
-## Known Bottlenecks & Planned Mitigations
+## Implemented Mitigations & Trade-offs
 
-### 1. Serial Order Reconciliation (`src/bin/worker.rs`)
-- **Current limit:** Fetches at most 20 stale orders every 60 seconds and calls the payment gateway status endpoint sequentially. During a prolonged gateway outage, stale orders will accumulate faster than 20/min.
-- **10x fix:** Increase batch size, execute gateway status probes concurrently with bounded concurrency (`buffer_unordered(10)` + shared `CircuitBreaker`), and run multiple worker replicas (already safe via `FOR UPDATE SKIP LOCKED`).
+### 1. Parallel Order Reconciliation (`src/services/worker.rs`)
+- **Implemented:** Sweeps all stale `WAITING_PAYMENT` / `CREATING_PAYMENT` orders in batches of 32 (`buffer_unordered(8)`), tracks `seen_ids` per sweep so still-pending orders do not spin infinitely, and expands the partial index `orders_status_created_idx` to include `CREATING_PAYMENT`.
+- **Remaining 10x limit:** Single-instance loop shares one HTTP pool; horizontal scaling across multiple worker replicas is already safe via `FOR UPDATE SKIP LOCKED`.
 
-### 2. Full-Table Ledger Audit (`audit_ledger` in `src/bin/worker.rs`)
-- **Current limit:** Runs `SUM(amount)` and `GROUP BY transaction_id` over the entire `ledger_entries` table every 60 seconds. Fine at thousands of rows; becomes expensive I/O at tens of millions of rows.
-- **10x fix:** Partition `ledger_entries` by `created_at` (monthly), audit incrementally by `(created_at, id)` watermark or per-batch closing snapshots, and run audits against a read replica.
+### 2. Incremental Ledger Audit (`audit_ledger` in `src/services/worker.rs`)
+- **Implemented:** Uses a single-row checkpoint (`ledger_audit_state`) to sum only new rows (`id > last_entry_id`) and validate balance only for `transaction_id`s touched in that window.
+- **Trade-off:** Applies a 5-second age filter (`created_at < NOW() - INTERVAL '5 seconds'`) before advancing the `BIGSERIAL` watermark so in-flight transactions do not create false-positive sequence gaps. At tens of millions of rows, monthly partitioning on `created_at` and read-replica execution are the next step.
 
-### 3. Per-Item Stock Updates in Checkout & Stock Restore
-- **Current limit:** Decrements/restores stock with one `UPDATE products` roundtrip per line item inside the transaction.
-- **10x fix:** Batch updates into a single statement using `UNNEST($1::int[], $2::int[])` sorted by `product_id ASC`, cutting DB roundtrips and lock hold time for large carts.
+### 3. Batched Stock & Order Item SQL
+- **Implemented:** `create_order_tx1` decrements stock and inserts `order_items` via single `UNNEST` queries; `restore_order_stock` restores all items in one `UPDATE ... FROM` statement.
 
-### 4. Versioned Product Cache Lookup (`src/infra/cache.rs`)
-- **Current limit:** Every `GET /api/products` request performs a `GET products:version` call to Redis before checking L1/L2 cache (eliminates `SCAN`, but adds one small Redis roundtrip per read).
-- **10x fix:** Cache the version counter locally in memory (`AtomicU64`) and update it solely from the existing `cache:invalidate:products` Pub/Sub listener, keeping a short TTL fallback if Pub/Sub disconnects.
+### 4. In-Memory Product Cache Version (`src/infra/cache.rs`)
+- **Implemented:** Reads the product cache version from a process-local `AtomicU64` (zero extra Redis `GET` roundtrips per product request). Startup and Pub/Sub reconnects call `sync_products_cache_version`, and invalidations publish the incremented version over `cache:invalidate:products`.
+- **Trade-off:** If a replica misses a Pub/Sub message during a brief network blip before reconnecting, it can serve stale versioned keys until reconnect sync or L1/L2 TTL expiration (3s / 30s).
 
-### 5. Single Broadcast Channel Fanout for SSE (`src/infra/order_events.rs`)
-- **Current limit:** Every active SSE connection receives all order events from the shared `tokio::sync::broadcast` channel and filters by `order_id` in memory.
-- **10x fix:** Replace the single broadcast channel with a sharded map (`DashMap<Uuid, broadcast::Sender<...>>` or per-order channel registry cleaned up when receiver count hits 0).
+### 5. Per-Order SSE Channel Map (`src/infra/order_events.rs`)
+- **Implemented:** Replaced the global broadcast channel with `HashMap<Uuid, broadcast::Sender<String>>` managed by an RAII `OrderSubscription` guard that drops empty entries automatically.
 
-### 6. Login Rate Limiting Dimension (`src/routes/auth/login.rs`)
-- **Current limit:** Sliding-window rate limit keys only on normalized email (`rate_limit:login:{email}`). A distributed credential-stuffing attack across many emails is not throttled per source IP.
-- **10x fix:** Enforce dual limits: per `(IP, email)` and a broader per-IP ceiling (respecting trusted reverse-proxy headers).
+### 6. Dual Rate Limiting & JWT Role Trade-off
+- **Implemented:** Login enforces both per-IP (`20/min`) and per-email (`5/min`) sliding-window limits; register enforces per-IP (`10/min`).
+- **Implemented:** `UserRole` is embedded in access-token JWT claims so `AdminUser` performs zero DB queries per request.
+- **Trade-off:** Revoking or downgrading an admin's role takes effect immediately on token refresh (which re-reads `users.role`), or at most **15 minutes** later when the current access token expires.
 
-### 7. Wallet Ledger Not Yet Coupled to Order Payments
-- **Current limit:** `POST /api/webhooks/payment` transitions orders to `PAID` and emits `SEND_RECEIPT`, while `ledger_entries` currently records inter-user wallet transfers and system-clearing top-ups.
-- **10x fix:** Record order settlements as balanced double-entry postings (`SYSTEM_CLEARING` / `USER_WALLET` -> `MERCHANT_ESCROW`) in the webhook transaction and expose an authenticated top-up flow.
+### 7. Outbox Leasing & Retention
+- **Implemented:** `process_outbox_batch` leases events via an atomic CTE (`UPDATE ... RETURNING`) with `attempts` as an optimistic fencing token, dispatches outside any DB transaction, and deletes `SENT` events older than 7 days (`cleanup_sent_outbox_events`).
 
-### 8. Runtime SQL vs Compile-Time Checked Queries & Observability
-- **Current limit:** Uses `sqlx::query_as::<_, T>` (schema drift caught at runtime/integration tests rather than compile time), handlers mix HTTP/business/SQL layers, and there is structured JSON logging without Prometheus `/metrics`.
-- **10x fix:** Introduce a service/repository split for complex domains (`checkout`, `wallet`), adopt `sqlx::query_as!` with offline `.sqlx/` cache in CI, and expose `/metrics` (HTTP latency histograms, circuit breaker state gauge, outbox `PENDING`/`DEAD` gauges).
+## Remaining Backlog
+
+### Wallet Ledger Not Yet Coupled to Order Payments
+- `POST /api/webhooks/payment` transitions orders to `PAID` and emits `SEND_RECEIPT`, while `ledger_entries` currently records inter-user wallet transfers and system-clearing top-ups.
+- **Planned fix:** Post balanced double-entry order settlements (`SYSTEM_CLEARING` / `USER_WALLET` -> `MERCHANT_ESCROW`) in the webhook transaction and expose an authenticated top-up flow.
+
+### Observability & Layering
+- Structured JSON logging is in place, but Prometheus `/metrics` (HTTP latency histograms, circuit breaker state gauge, outbox `PENDING`/`DEAD` gauges) is not yet exposed.
+- Handlers outside `worker` (`checkout`, `wallet`, `webhooks`) can be extracted into `src/services/` as domain complexity grows.
