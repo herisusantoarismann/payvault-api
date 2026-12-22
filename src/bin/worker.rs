@@ -9,7 +9,7 @@ use std::{
 use payvault_api::{
     config::AppState,
     infra::cache::invalidate_products,
-    routes::{orders::OrderStatus, webhooks::order_event_channel},
+    routes::{mock_gateway::MockStatusResponse, orders::OrderStatus, webhooks::order_event_channel},
 };
 use redis::AsyncCommands;
 use serde_json::Value;
@@ -33,7 +33,8 @@ struct OutboxEventRow {
 #[derive(FromRow)]
 struct StaleOrderRow {
     id: Uuid,
-    status: OrderStatus,
+    user_id: Uuid,
+    total_amount: i64,
 }
 
 #[derive(FromRow)]
@@ -144,75 +145,156 @@ async fn process_outbox_batch(state: &AppState) -> Result<usize, sqlx::Error> {
 }
 
 async fn reconcile_stale_orders(state: &AppState) -> Result<usize, sqlx::Error> {
-    let mut tx = state.db.begin().await?;
-
+    // 1. Query candidate stale orders without holding locks across HTTP calls.
     let stale_orders = sqlx::query_as::<_, StaleOrderRow>(
         r#"
-            SELECT id, status
+            SELECT id, user_id, total_amount
             FROM orders
             WHERE status IN ('WAITING_PAYMENT', 'CREATING_PAYMENT')
               AND created_at < NOW() - INTERVAL '10 minutes'
             ORDER BY created_at ASC
             LIMIT 20
-            FOR UPDATE SKIP LOCKED
         "#,
     )
-    .fetch_all(&mut *tx)
+    .fetch_all(&state.db)
     .await?;
 
-    let mut updated_events = Vec::with_capacity(stale_orders.len());
+    let mut updated_events = Vec::new();
+    let mut restored_any_stock = false;
 
     for order in stale_orders {
-        let (status_str, status_enum) = match order.status {
-            OrderStatus::WaitingPayment => ("EXPIRED", OrderStatus::Expired),
-            _ => ("FAILED", OrderStatus::Failed),
+        // 2. Check payment gateway status OUTSIDE any DB transaction.
+        let status_url = format!("{}/{}", state.payment_gateway_status_url.trim_end_matches('/'), order.id);
+        let gw_status = match state.http.get(&status_url).send().await {
+            Ok(resp) if resp.status().is_success() => match resp.json::<MockStatusResponse>().await {
+                Ok(body) => body.status.to_uppercase(),
+                Err(err) => {
+                    tracing::warn!(order_id = %order.id, error = %err, "Invalid gateway status JSON, skipping reconciliation");
+                    continue;
+                }
+            },
+            Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => "NOT_FOUND".to_string(),
+            Ok(resp) => {
+                tracing::warn!(order_id = %order.id, status = %resp.status(), "Gateway status returned error, skipping reconciliation");
+                continue;
+            }
+            Err(err) => {
+                tracing::warn!(order_id = %order.id, error = %err, "Gateway status unreachable, skipping reconciliation");
+                continue;
+            }
         };
 
-        let items = sqlx::query_as::<_, StaleOrderItemRow>(
+        // 3. Apply the verified transition in a short atomic DB transaction.
+        let mut tx = state.db.begin().await?;
+        let locked_status: Option<OrderStatus> = sqlx::query_scalar(
             r#"
-                SELECT product_id, qty
-                FROM order_items
-                WHERE order_id = $1
-                ORDER BY product_id ASC
+                SELECT status
+                FROM orders
+                WHERE id = $1 AND status IN ('WAITING_PAYMENT', 'CREATING_PAYMENT')
+                FOR UPDATE SKIP LOCKED
             "#,
         )
         .bind(order.id)
-        .fetch_all(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
 
-        sqlx::query(
-            r#"
-                UPDATE orders
-                SET status = $1, version = version + 1, updated_at = NOW()
-                WHERE id = $2
-            "#,
-        )
-        .bind(status_str)
-        .bind(order.id)
-        .execute(&mut *tx)
-        .await?;
+        let Some(current_status) = locked_status else {
+            tx.rollback().await?;
+            continue;
+        };
 
-        for item in items {
-            sqlx::query(
-                r#"
-                    UPDATE products
-                    SET stock = stock + $1, version = version + 1, updated_at = NOW()
-                    WHERE id = $2
-                "#,
-            )
-            .bind(item.qty)
-            .bind(item.product_id)
-            .execute(&mut *tx)
-            .await?;
+        match gw_status.as_str() {
+            "PAID" => {
+                sqlx::query(
+                    r#"
+                        UPDATE orders
+                        SET status = 'PAID', version = version + 1, updated_at = NOW()
+                        WHERE id = $1
+                    "#,
+                )
+                .bind(order.id)
+                .execute(&mut *tx)
+                .await?;
+
+                let outbox_payload = serde_json::json!({
+                    "order_id": order.id,
+                    "user_id": order.user_id,
+                    "total_amount": order.total_amount,
+                });
+                sqlx::query(
+                    r#"
+                        INSERT INTO outbox_events (event_type, payload, queue_tier, status)
+                        VALUES ('SEND_RECEIPT', $1, 'critical', 'PENDING')
+                    "#,
+                )
+                .bind(&outbox_payload)
+                .execute(&mut *tx)
+                .await?;
+
+                tx.commit().await?;
+                updated_events.push((order.id, OrderStatus::Paid));
+            }
+            "FAILED" | "EXPIRED" | "NOT_FOUND" => {
+                let (status_str, status_enum) = if gw_status == "FAILED" || current_status == OrderStatus::CreatingPayment {
+                    ("FAILED", OrderStatus::Failed)
+                } else {
+                    ("EXPIRED", OrderStatus::Expired)
+                };
+
+                let items = sqlx::query_as::<_, StaleOrderItemRow>(
+                    r#"
+                        SELECT product_id, qty
+                        FROM order_items
+                        WHERE order_id = $1
+                        ORDER BY product_id ASC
+                    "#,
+                )
+                .bind(order.id)
+                .fetch_all(&mut *tx)
+                .await?;
+
+                sqlx::query(
+                    r#"
+                        UPDATE orders
+                        SET status = $1, version = version + 1, updated_at = NOW()
+                        WHERE id = $2
+                    "#,
+                )
+                .bind(status_str)
+                .bind(order.id)
+                .execute(&mut *tx)
+                .await?;
+
+                for item in items {
+                    sqlx::query(
+                        r#"
+                            UPDATE products
+                            SET stock = stock + $1, version = version + 1, updated_at = NOW()
+                            WHERE id = $2
+                        "#,
+                    )
+                    .bind(item.qty)
+                    .bind(item.product_id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+
+                tx.commit().await?;
+                restored_any_stock = true;
+                updated_events.push((order.id, status_enum));
+            }
+            _ => {
+                // Still pending at the gateway -> leave untouched and check again next tick.
+                tx.rollback().await?;
+            }
         }
-
-        updated_events.push((order.id, status_enum));
     }
 
-    tx.commit().await?;
+    if restored_any_stock {
+        invalidate_products(&state.redis).await;
+    }
 
     if !updated_events.is_empty() {
-        invalidate_products(&state.redis).await;
         for (order_id, status) in &updated_events {
             if let Ok(payload) = serde_json::to_string(&serde_json::json!({
                 "order_id": order_id,
@@ -229,7 +311,7 @@ async fn reconcile_stale_orders(state: &AppState) -> Result<usize, sqlx::Error> 
         }
         tracing::info!(
             count = updated_events.len(),
-            "Reconciled stale orders and restored stock"
+            "Reconciled stale orders against payment gateway"
         );
     }
 
@@ -270,10 +352,32 @@ async fn audit_ledger(state: &AppState) -> Result<(), sqlx::Error> {
 }
 
 async fn shutdown_signal(flag: Arc<AtomicBool>) {
-    if let Err(err) = tokio::signal::ctrl_c().await {
-        tracing::error!("Failed to install Ctrl+C handler: {err}");
-        return;
+    let ctrl_c = async {
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            tracing::error!("Failed to install Ctrl+C handler: {err}");
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(err) => {
+                tracing::error!("Failed to install SIGTERM handler: {err}");
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
     }
+
     flag.store(true, Ordering::SeqCst);
     tracing::info!("Worker shutdown signal received, exiting...");
 }
@@ -283,6 +387,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     dotenvy::dotenv().ok();
 
     tracing_subscriber::fmt()
+        .json()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
