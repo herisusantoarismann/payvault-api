@@ -1,16 +1,17 @@
+use std::sync::LazyLock;
+
 use axum::{extract::State, http::HeaderMap, response::AppendHeaders, Json};
 use chrono::Utc;
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use redis::AsyncCommands;
 use uuid::Uuid;
 
-use std::sync::LazyLock;
-
 use super::{
     build_auth_cookies, extract_cookie, Claims, RefreshClaims, ACCESS_TTL_SECS, REFRESH_TTL_SECS,
 };
 use crate::{
     config::AppState,
+    domain::UserRole,
     error::{AppError, AppResult},
     response::{ApiResponse, ErrorResponse, MessageResponse},
 };
@@ -58,7 +59,7 @@ pub async fn refresh_token(
 
     let token_data = decode::<RefreshClaims>(
         &refresh_token,
-        &DecodingKey::from_secret(state.jwt_refresh_secret.as_bytes()),
+        &DecodingKey::from_secret(state.config.jwt_refresh_secret.as_bytes()),
         &Validation::default(),
     )
     .map_err(|_| AppError::Unauthorized("Invalid or expired refresh token".into()))?;
@@ -66,22 +67,22 @@ pub async fn refresh_token(
     let redis_key = format!("refresh_family:{}", token_data.claims.family_id);
     let mut redis_conn = state.redis.clone();
 
-    let user_active = sqlx::query("SELECT 1 FROM users WHERE id = $1 AND deleted_at IS NULL")
-        .bind(token_data.claims.sub)
-        .fetch_optional(&state.db)
-        .await?;
+    let user_role: Option<UserRole> =
+        sqlx::query_scalar("SELECT role FROM users WHERE id = $1 AND deleted_at IS NULL")
+            .bind(token_data.claims.sub)
+            .fetch_optional(&state.db)
+            .await?;
 
-    if user_active.is_none() {
+    let Some(role) = user_role else {
         let _: () = redis_conn.del(&redis_key).await.unwrap_or(());
         return Err(AppError::Unauthorized(
             "Account is inactive or has been deleted".into(),
         ));
-    }
+    };
 
     let now = Utc::now().timestamp() as usize;
     let new_refresh_jti = Uuid::new_v4();
 
-    // Atomic compare-and-swap rotation in Redis prevents concurrent refresh replays.
     let status: String = ROTATE_REFRESH_SCRIPT
         .key(&redis_key)
         .arg(token_data.claims.jti.to_string())
@@ -109,10 +110,11 @@ pub async fn refresh_token(
         &Claims {
             jti: Uuid::new_v4(),
             sub: token_data.claims.sub,
+            role,
             exp: now + ACCESS_TTL_SECS,
             iat: now,
         },
-        &EncodingKey::from_secret(state.jwt_access_secret.as_bytes()),
+        &EncodingKey::from_secret(state.config.jwt_access_secret.as_bytes()),
     )
     .map_err(|e| AppError::Internal(e.to_string()))?;
 
@@ -125,7 +127,7 @@ pub async fn refresh_token(
             exp: now + REFRESH_TTL_SECS,
             iat: now,
         },
-        &EncodingKey::from_secret(state.jwt_refresh_secret.as_bytes()),
+        &EncodingKey::from_secret(state.config.jwt_refresh_secret.as_bytes()),
     )
     .map_err(|e| AppError::Internal(e.to_string()))?;
 

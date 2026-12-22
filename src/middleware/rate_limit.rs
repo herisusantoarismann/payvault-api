@@ -1,5 +1,6 @@
-use std::sync::LazyLock;
+use std::{net::SocketAddr, sync::LazyLock};
 
+use axum::{extract::ConnectInfo, http::HeaderMap, Extension};
 use chrono::Utc;
 use redis::aio::ConnectionManager;
 use uuid::Uuid;
@@ -21,10 +22,29 @@ const SLIDING_WINDOW_LUA: &str = r#"
     redis.call('ZADD', key, now, member)
     redis.call('PEXPIRE', key, window)
     return 1
-    "#;
+"#;
 
 static SLIDING_WINDOW_SCRIPT: LazyLock<redis::Script> =
     LazyLock::new(|| redis::Script::new(SLIDING_WINDOW_LUA));
+
+pub fn extract_client_ip(
+    headers: &HeaderMap,
+    connect_info: Option<&Extension<ConnectInfo<SocketAddr>>>,
+) -> String {
+    if let Some(forwarded) = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| raw.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return forwarded.to_string();
+    }
+
+    connect_info
+        .map(|Extension(ConnectInfo(addr))| addr.ip().to_string())
+        .unwrap_or_else(|| "unknown".to_string())
+}
 
 pub async fn check_rate_limit(
     redis: &ConnectionManager,

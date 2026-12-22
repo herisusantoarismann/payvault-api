@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 use crate::{
     config::AppState,
+    domain::{OutboxStatus, OutboxTier},
     error::{AppError, AppResult},
     infra::{
         cache::invalidate_products,
@@ -77,7 +78,11 @@ pub async fn payment_webhook(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| AppError::Unauthorized("Missing X-Signature header".into()))?;
 
-    if !verify_hmac_sha256(state.webhook_hmac_secret.as_bytes(), &body, signature) {
+    if !verify_hmac_sha256(
+        state.config.webhook_hmac_secret.as_bytes(),
+        &body,
+        signature,
+    ) {
         return Err(AppError::Unauthorized("Invalid webhook signature".into()));
     }
 
@@ -141,10 +146,12 @@ pub async fn payment_webhook(
             sqlx::query(
                 r#"
                     INSERT INTO outbox_events (event_type, payload, queue_tier, status)
-                    VALUES ('SEND_RECEIPT', $1, 'critical', 'PENDING')
+                    VALUES ('SEND_RECEIPT', $1, $2, $3)
                 "#,
             )
             .bind(&outbox_payload)
+            .bind(OutboxTier::Critical)
+            .bind(OutboxStatus::Pending)
             .execute(&mut *tx)
             .await?;
 

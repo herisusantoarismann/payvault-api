@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use crate::{
     config::AppState,
+    domain::{AccountType, EntryType},
     error::{AppError, AppResult},
     infra::{
         cursor::{decode_cursor, encode_cursor},
@@ -49,7 +50,7 @@ pub struct LedgerEntryItem {
     id: i64,
     transaction_id: Uuid,
     amount: i64,
-    entry_type: String,
+    entry_type: EntryType,
     reference_id: Option<String>,
     created_at: DateTime<Utc>,
 }
@@ -98,10 +99,11 @@ pub async fn wallet(
         r#"
             SELECT id, cached_balance
             FROM accounts
-            WHERE user_id = $1 AND account_type = 'USER_WALLET'
+            WHERE user_id = $1 AND account_type = $2
         "#,
     )
     .bind(auth.user_id)
+    .bind(AccountType::UserWallet)
     .fetch_optional(&state.db)
     .await?
     .ok_or_else(|| AppError::NotFound("Wallet not found".into()))?;
@@ -172,11 +174,12 @@ async fn execute_transfer_tx(
             FROM accounts a
             JOIN users u ON u.id = a.user_id
             WHERE a.user_id = ANY($1)
-              AND a.account_type = 'USER_WALLET'
+              AND a.account_type = $2
               AND u.deleted_at IS NULL
         "#,
     )
     .bind(&[sender_user_id, recipient_user_id][..])
+    .bind(AccountType::UserWallet)
     .fetch_all(&mut *tx)
     .await?;
 
@@ -236,14 +239,16 @@ async fn execute_transfer_tx(
         r#"
             INSERT INTO ledger_entries (transaction_id, account_id, amount, entry_type, reference_id)
             VALUES
-                ($1, $2, -$4, 'TRANSFER_OUT', $5),
-                ($1, $3, $4, 'TRANSFER_IN', $5)
+                ($1, $2, -$4, $5, $7),
+                ($1, $3, $4, $6, $7)
         "#,
     )
     .bind(transaction_id)
     .bind(from_account_id)
     .bind(to_account_id)
     .bind(amount)
+    .bind(EntryType::TransferOut)
+    .bind(EntryType::TransferIn)
     .bind(reference_id)
     .execute(&mut *tx)
     .await?;

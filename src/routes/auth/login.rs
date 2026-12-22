@@ -1,10 +1,15 @@
-use std::sync::LazyLock;
+use std::{net::SocketAddr, sync::LazyLock};
 
 use argon2::{
     password_hash::{rand_core::OsRng, PasswordHasher, SaltString},
     Argon2, PasswordHash, PasswordVerifier,
 };
-use axum::{extract::State, response::AppendHeaders, Json};
+use axum::{
+    extract::{ConnectInfo, State},
+    http::HeaderMap,
+    response::AppendHeaders,
+    Extension, Json,
+};
 use chrono::Utc;
 use jsonwebtoken::{encode, EncodingKey, Header};
 use redis::AsyncCommands;
@@ -17,6 +22,13 @@ use validator::Validate;
 use super::{
     build_auth_cookies, AccountResponse, Claims, RefreshClaims, ACCESS_TTL_SECS, REFRESH_TTL_SECS,
 };
+use crate::{
+    config::AppState,
+    domain::{AccountType, UserRole},
+    error::{AppError, AppResult},
+    middleware::rate_limit::{check_rate_limit, extract_client_ip},
+    response::{ApiResponse, ErrorResponse},
+};
 
 static DUMMY_PASSWORD_HASH: LazyLock<String> = LazyLock::new(|| {
     let salt = SaltString::generate(&mut OsRng);
@@ -25,12 +37,6 @@ static DUMMY_PASSWORD_HASH: LazyLock<String> = LazyLock::new(|| {
         .expect("dummy argon2 hash generation should succeed")
         .to_string()
 });
-use crate::{
-    config::AppState,
-    error::{AppError, AppResult},
-    middleware::rate_limit::check_rate_limit,
-    response::{ApiResponse, ErrorResponse},
-};
 
 #[derive(Deserialize, ToSchema, Validate)]
 pub struct UserLoginRequest {
@@ -51,7 +57,7 @@ pub struct UserLoginRequest {
 struct UserLoginRow {
     id: Uuid,
     email: String,
-    role: String,
+    role: UserRole,
     password_hash: String,
     account_id: Uuid,
     cached_balance: i64,
@@ -65,7 +71,7 @@ pub struct UserLoginResponse {
     pub email: String,
 
     #[schema(example = "USER")]
-    pub role: String,
+    pub role: UserRole,
 
     pub account: AccountResponse,
 }
@@ -84,6 +90,8 @@ pub struct UserLoginResponse {
 )]
 pub async fn login_user(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(payload): Json<UserLoginRequest>,
 ) -> AppResult<(
     AppendHeaders<[(axum::http::HeaderName, String); 2]>,
@@ -91,8 +99,16 @@ pub async fn login_user(
 )> {
     payload.validate()?;
 
-    let lowercase_email = payload.email.trim().to_lowercase();
+    let client_ip = extract_client_ip(&headers, connect_info.as_ref());
+    check_rate_limit(
+        &state.redis,
+        &format!("rate_limit:login:ip:{client_ip}"),
+        20,
+        60_000,
+    )
+    .await?;
 
+    let lowercase_email = payload.email.trim().to_lowercase();
     check_rate_limit(
         &state.redis,
         &format!("rate_limit:login:{lowercase_email}"),
@@ -113,12 +129,13 @@ pub async fn login_user(
             FROM users u
             JOIN accounts a
               ON a.user_id = u.id
-             AND a.account_type = 'USER_WALLET'
+             AND a.account_type = $2
             WHERE u.email = $1
               AND u.deleted_at IS NULL
         "#,
     )
     .bind(lowercase_email)
+    .bind(AccountType::UserWallet)
     .fetch_optional(&state.db)
     .await?;
 
@@ -151,6 +168,7 @@ pub async fn login_user(
     let claims_access_token = Claims {
         jti: Uuid::new_v4(),
         sub: user.id,
+        role: user.role,
         exp: exp_access_token,
         iat: now,
     };
@@ -166,14 +184,14 @@ pub async fn login_user(
     let access_token = encode(
         &Header::default(),
         &claims_access_token,
-        &EncodingKey::from_secret(state.jwt_access_secret.as_bytes()),
+        &EncodingKey::from_secret(state.config.jwt_access_secret.as_bytes()),
     )
     .map_err(|e| AppError::Internal(e.to_string()))?;
 
     let refresh_token = encode(
         &Header::default(),
         &claims_refresh_token,
-        &EncodingKey::from_secret(state.jwt_refresh_secret.as_bytes()),
+        &EncodingKey::from_secret(state.config.jwt_refresh_secret.as_bytes()),
     )
     .map_err(|e| AppError::Internal(e.to_string()))?;
 

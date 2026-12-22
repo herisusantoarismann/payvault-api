@@ -1,7 +1,7 @@
 use std::{
     future::Future,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, LazyLock,
     },
     time::Duration,
@@ -15,41 +15,12 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{AppError, AppResult};
 
-/// Redis Pub/Sub channel for broadcasting L1 cache invalidation across instances.
 pub const PRODUCTS_INVALIDATION_CHANNEL: &str = "cache:invalidate:products";
-
-/// Redis key holding the monotonically increasing products cache version.
 const PRODUCTS_CACHE_VERSION_KEY: &str = "products:version";
-
-/// Short timeout so unreachable Redis fails open quickly instead of blocking requests.
 const REDIS_TIMEOUT: Duration = Duration::from_millis(250);
 
-/// Returns the current products cache version (fail-open returns `0`).
-pub async fn get_products_cache_version(redis: &ConnectionManager) -> u64 {
-    let mut conn = redis.clone();
-    match tokio::time::timeout(
-        REDIS_TIMEOUT,
-        conn.get::<_, Option<u64>>(PRODUCTS_CACHE_VERSION_KEY),
-    )
-    .await
-    {
-        Ok(Ok(Some(v))) => v,
-        Ok(Ok(None)) => 0,
-        Ok(Err(err)) => {
-            tracing::warn!(error = %err, "Failed to read products cache version from Redis");
-            0
-        }
-        Err(_) => {
-            tracing::warn!("Timed out reading products cache version from Redis");
-            0
-        }
-    }
-}
+static PRODUCTS_CACHE_VERSION: AtomicU64 = AtomicU64::new(0);
 
-/// L1 in-memory LRU cache (TTL 3 seconds) shared across all requests in this process.
-///
-/// Using `moka::future::Cache::try_get_with` automatically provides singleflight
-/// deduplication on cache misses.
 static L1_CACHE: LazyLock<Cache<String, String>> = LazyLock::new(|| {
     Cache::builder()
         .max_capacity(1_000)
@@ -57,10 +28,31 @@ static L1_CACHE: LazyLock<Cache<String, String>> = LazyLock::new(|| {
         .build()
 });
 
-/// Reads from L1 (`moka`, 3s) -> L2 (Redis) -> DB `loader`, with singleflight and fail-open.
-///
-/// If Redis is unavailable, errors are logged as warnings and requests transparently
-/// fall back to `loader` (fail-open).
+pub fn get_products_cache_version() -> u64 {
+    PRODUCTS_CACHE_VERSION.load(Ordering::Acquire)
+}
+
+pub async fn sync_products_cache_version(redis: &ConnectionManager) {
+    let mut conn = redis.clone();
+    match tokio::time::timeout(
+        REDIS_TIMEOUT,
+        conn.get::<_, Option<u64>>(PRODUCTS_CACHE_VERSION_KEY),
+    )
+    .await
+    {
+        Ok(Ok(Some(v))) => {
+            PRODUCTS_CACHE_VERSION.fetch_max(v, Ordering::AcqRel);
+        }
+        Ok(Ok(None)) => {}
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "Failed to sync products cache version from Redis");
+        }
+        Err(_) => {
+            tracing::warn!("Timed out syncing products cache version from Redis");
+        }
+    }
+}
+
 pub async fn get_or_load<T, F, Fut>(
     redis: &ConnectionManager,
     key: &str,
@@ -79,7 +71,6 @@ where
         .try_get_with(key_owned.clone(), async move {
             let mut conn = redis_conn;
 
-            // 1. Try L2 (Redis) — fail-open if Redis is down or slow
             match tokio::time::timeout(REDIS_TIMEOUT, conn.get::<_, Option<String>>(&key_owned))
                 .await
             {
@@ -93,12 +84,10 @@ where
                 }
             }
 
-            // 2. Cache miss -> run DB loader (deduplicated via moka singleflight)
             let data = loader().await?;
             let serialized =
                 serde_json::to_string(&data).map_err(|e| AppError::Internal(e.to_string()))?;
 
-            // 3. Populate L2 (Redis) — fail-open if Redis is down or slow
             match tokio::time::timeout(
                 REDIS_TIMEOUT,
                 conn.set_ex::<_, _, ()>(&key_owned, &serialized, l2_ttl_secs),
@@ -133,7 +122,6 @@ where
     serde_json::from_str::<T>(&json).map_err(|e| AppError::Internal(e.to_string()))
 }
 
-/// Computes a quoted SHA-256 `ETag` header value from any serializable payload.
 pub fn compute_etag<T: Serialize>(value: &T) -> AppResult<String> {
     let bytes = serde_json::to_vec(value).map_err(|e| AppError::Internal(e.to_string()))?;
     let hash = Sha256::digest(&bytes);
@@ -141,32 +129,36 @@ pub fn compute_etag<T: Serialize>(value: &T) -> AppResult<String> {
     Ok(format!("\"{short_hex}\""))
 }
 
-/// Clears local L1 cache, bumps the O(1) Redis version key, and broadcasts Pub/Sub invalidation.
 pub async fn invalidate_products(redis: &ConnectionManager) {
     L1_CACHE.invalidate_all();
 
     let mut conn = redis.clone();
 
-    match tokio::time::timeout(
+    let new_version = match tokio::time::timeout(
         REDIS_TIMEOUT,
         conn.incr::<_, _, u64>(PRODUCTS_CACHE_VERSION_KEY, 1),
     )
     .await
     {
-        Ok(Ok(_)) => {}
+        Ok(Ok(v)) => {
+            PRODUCTS_CACHE_VERSION.fetch_max(v, Ordering::AcqRel);
+            v
+        }
         Ok(Err(err)) => {
+            PRODUCTS_CACHE_VERSION.fetch_add(1, Ordering::AcqRel);
             tracing::warn!(error = %err, "Failed to increment products cache version in Redis");
             return;
         }
         Err(_) => {
+            PRODUCTS_CACHE_VERSION.fetch_add(1, Ordering::AcqRel);
             tracing::warn!("Timed out incrementing products cache version in Redis");
             return;
         }
-    }
+    };
 
     match tokio::time::timeout(
         REDIS_TIMEOUT,
-        conn.publish::<_, _, ()>(PRODUCTS_INVALIDATION_CHANNEL, "invalidate"),
+        conn.publish::<_, _, ()>(PRODUCTS_INVALIDATION_CHANNEL, new_version.to_string()),
     )
     .await
     {
@@ -180,14 +172,15 @@ pub async fn invalidate_products(redis: &ConnectionManager) {
     }
 }
 
-/// Clears all entries from the local L1 cache (called by Redis Pub/Sub listener).
 pub fn clear_l1_cache() {
     L1_CACHE.invalidate_all();
 }
 
-/// Spawns a background task subscribed to [`PRODUCTS_INVALIDATION_CHANNEL`] so all
-/// API instances clear their local L1 cache when any instance invalidates products.
-pub fn spawn_l1_invalidation_listener(redis_url: String, shutdown: Arc<AtomicBool>) {
+pub fn spawn_l1_invalidation_listener(
+    redis: ConnectionManager,
+    redis_url: String,
+    shutdown: Arc<AtomicBool>,
+) {
     tokio::spawn(async move {
         let mut backoff_secs = 1u64;
         while !shutdown.load(Ordering::Relaxed) {
@@ -218,6 +211,7 @@ pub fn spawn_l1_invalidation_listener(redis_url: String, shutdown: Arc<AtomicBoo
                 continue;
             }
 
+            sync_products_cache_version(&redis).await;
             backoff_secs = 1;
             tracing::info!(
                 channel = PRODUCTS_INVALIDATION_CHANNEL,
@@ -229,7 +223,16 @@ pub fn spawn_l1_invalidation_listener(redis_url: String, shutdown: Arc<AtomicBoo
                 tokio::select! {
                     maybe_msg = stream.next() => {
                         match maybe_msg {
-                            Some(_) => {
+                            Some(msg) => {
+                                if let Ok(raw) = msg.get_payload::<String>() {
+                                    if let Ok(v) = raw.parse::<u64>() {
+                                        PRODUCTS_CACHE_VERSION.fetch_max(v, Ordering::AcqRel);
+                                    } else {
+                                        PRODUCTS_CACHE_VERSION.fetch_add(1, Ordering::AcqRel);
+                                    }
+                                } else {
+                                    PRODUCTS_CACHE_VERSION.fetch_add(1, Ordering::AcqRel);
+                                }
                                 clear_l1_cache();
                                 tracing::debug!("Cleared local L1 cache from Pub/Sub invalidation event");
                             }

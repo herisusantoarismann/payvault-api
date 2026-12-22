@@ -1,41 +1,52 @@
-use redis::aio::ConnectionManager;
-use sqlx::postgres::PgPoolOptions;
-use sqlx::PgPool;
 use std::sync::{atomic::AtomicBool, Arc};
 use std::time::Duration;
 
-use crate::infra::{circuit_breaker::CircuitBreaker, order_events::OrderEventHub};
+use redis::aio::ConnectionManager;
+use sqlx::postgres::PgPoolOptions;
+use sqlx::PgPool;
 
-#[derive(Clone)]
-pub struct AppState {
-    pub db: PgPool,
-    pub redis: ConnectionManager,
+use crate::infra::{
+    cache::sync_products_cache_version, circuit_breaker::CircuitBreaker,
+    order_events::OrderEventHub,
+};
+
+const MIN_SECRET_LEN: usize = 32;
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub app_host: String,
+    pub app_port: u16,
+    pub database_url: String,
     pub redis_url: String,
-    pub is_shutting_down: Arc<AtomicBool>,
+    pub db_max_connections: u32,
+    pub run_migrations: bool,
     pub jwt_access_secret: String,
     pub jwt_refresh_secret: String,
     pub webhook_hmac_secret: String,
-    pub http: reqwest::Client,
     pub payment_gateway_url: String,
     pub payment_gateway_status_url: String,
     pub allowed_origin: String,
     pub enable_mock_gateway: bool,
-    pub gateway_cb: CircuitBreaker,
-    pub order_events: OrderEventHub,
 }
 
-impl AppState {
-    pub async fn from_env() -> Result<Self, Box<dyn std::error::Error>> {
+impl Config {
+    pub fn from_env() -> Result<Self, Box<dyn std::error::Error>> {
+        let app_host = std::env::var("APP_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
+        let app_port = std::env::var("APP_PORT")
+            .unwrap_or_else(|_| "8080".to_string())
+            .parse::<u16>()?;
         let database_url = std::env::var("DATABASE_URL")?;
         let redis_url = std::env::var("REDIS_URL")?;
         let db_max_connections = std::env::var("DB_MAX_CONNECTIONS")
             .unwrap_or_else(|_| "20".to_string())
             .parse::<u32>()?;
+        let run_migrations = std::env::var("RUN_MIGRATIONS")
+            .ok()
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no"))
+            .unwrap_or(true);
         let jwt_access_secret = std::env::var("JWT_ACCESS_SECRET")?;
         let jwt_refresh_secret = std::env::var("JWT_REFRESH_SECRET")?;
         let webhook_hmac_secret = std::env::var("WEBHOOK_HMAC_SECRET")?;
-        let app_host = std::env::var("APP_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
-        let app_port = std::env::var("APP_PORT").unwrap_or_else(|_| "8080".to_string());
         let payment_gateway_url = std::env::var("PAYMENT_GATEWAY_URL")
             .unwrap_or_else(|_| format!("http://{app_host}:{app_port}/mock/gateway/charge"));
         let payment_gateway_status_url = std::env::var("PAYMENT_GATEWAY_STATUS_URL")
@@ -51,13 +62,77 @@ impl AppState {
             })
             .unwrap_or(cfg!(debug_assertions));
 
+        let config = Self {
+            app_host,
+            app_port,
+            database_url,
+            redis_url,
+            db_max_connections,
+            run_migrations,
+            jwt_access_secret,
+            jwt_refresh_secret,
+            webhook_hmac_secret,
+            payment_gateway_url,
+            payment_gateway_status_url,
+            allowed_origin,
+            enable_mock_gateway,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.db_max_connections == 0 {
+            return Err("DB_MAX_CONNECTIONS must be at least 1".into());
+        }
+        if self.jwt_access_secret.len() < MIN_SECRET_LEN {
+            return Err(format!(
+                "JWT_ACCESS_SECRET must be at least {MIN_SECRET_LEN} characters"
+            ));
+        }
+        if self.jwt_refresh_secret.len() < MIN_SECRET_LEN {
+            return Err(format!(
+                "JWT_REFRESH_SECRET must be at least {MIN_SECRET_LEN} characters"
+            ));
+        }
+        if self.webhook_hmac_secret.len() < MIN_SECRET_LEN {
+            return Err(format!(
+                "WEBHOOK_HMAC_SECRET must be at least {MIN_SECRET_LEN} characters"
+            ));
+        }
+        if self.database_url.trim().is_empty() {
+            return Err("DATABASE_URL must not be empty".into());
+        }
+        if self.redis_url.trim().is_empty() {
+            return Err("REDIS_URL must not be empty".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub struct AppState {
+    pub config: Config,
+    pub db: PgPool,
+    pub redis: ConnectionManager,
+    pub is_shutting_down: Arc<AtomicBool>,
+    pub http: reqwest::Client,
+    pub gateway_cb: CircuitBreaker,
+    pub order_events: OrderEventHub,
+}
+
+impl AppState {
+    pub async fn from_env() -> Result<Self, Box<dyn std::error::Error>> {
+        let config = Config::from_env()?;
+
         let db = PgPoolOptions::new()
-            .max_connections(db_max_connections)
-            .connect(&database_url)
+            .max_connections(config.db_max_connections)
+            .connect(&config.database_url)
             .await?;
 
-        let client = redis::Client::open(redis_url.as_str())?;
+        let client = redis::Client::open(config.redis_url.as_str())?;
         let redis = ConnectionManager::new(client).await?;
+        sync_products_cache_version(&redis).await;
 
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
@@ -67,20 +142,60 @@ impl AppState {
         let order_events = OrderEventHub::default();
 
         Ok(Self {
+            config,
             db,
             redis,
-            redis_url,
             is_shutting_down: Arc::new(AtomicBool::new(false)),
-            jwt_access_secret,
-            jwt_refresh_secret,
-            webhook_hmac_secret,
             http,
-            payment_gateway_url,
-            payment_gateway_status_url,
-            allowed_origin,
-            enable_mock_gateway,
             gateway_cb,
             order_events,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_config() -> Config {
+        Config {
+            app_host: "127.0.0.1".into(),
+            app_port: 8080,
+            database_url: "postgres://user:pass@localhost:5432/db".into(),
+            redis_url: "redis://localhost:6379/0".into(),
+            db_max_connections: 10,
+            run_migrations: true,
+            jwt_access_secret: "a".repeat(32),
+            jwt_refresh_secret: "b".repeat(32),
+            webhook_hmac_secret: "c".repeat(32),
+            payment_gateway_url: "http://localhost:8080/mock/gateway/charge".into(),
+            payment_gateway_status_url: "http://localhost:8080/mock/gateway/status".into(),
+            allowed_origin: "http://localhost:3000".into(),
+            enable_mock_gateway: true,
+        }
+    }
+
+    #[test]
+    fn config_accepts_valid_values() {
+        assert!(valid_config().validate().is_ok());
+    }
+
+    #[test]
+    fn config_rejects_short_secrets_and_zero_pool() {
+        let mut cfg = valid_config();
+        cfg.jwt_access_secret = "too-short".into();
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = valid_config();
+        cfg.jwt_refresh_secret = "too-short".into();
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = valid_config();
+        cfg.webhook_hmac_secret = "too-short".into();
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = valid_config();
+        cfg.db_max_connections = 0;
+        assert!(cfg.validate().is_err());
     }
 }

@@ -8,6 +8,7 @@ pub use logout::*;
 pub use refresh::*;
 pub use register::*;
 
+use crate::domain::UserRole;
 use axum::{
     http::{header, header::SET_COOKIE, HeaderMap},
     response::AppendHeaders,
@@ -30,6 +31,7 @@ pub struct AccountResponse {
 pub struct Claims {
     pub jti: Uuid,
     pub sub: Uuid,
+    pub role: UserRole,
     pub exp: usize,
     pub iat: usize,
 }

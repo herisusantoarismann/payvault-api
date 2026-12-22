@@ -1,8 +1,14 @@
+use std::net::SocketAddr;
+
 use argon2::{
     password_hash::{rand_core::OsRng, SaltString},
     Argon2, PasswordHasher,
 };
-use axum::{extract::State, http::StatusCode, Json};
+use axum::{
+    extract::{ConnectInfo, State},
+    http::{HeaderMap, StatusCode},
+    Extension, Json,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
@@ -13,7 +19,9 @@ use validator::{Validate, ValidationError};
 use super::AccountResponse;
 use crate::{
     config::AppState,
+    domain::AccountType,
     error::{AppError, AppResult},
+    middleware::rate_limit::{check_rate_limit, extract_client_ip},
     response::{ApiResponse, ErrorResponse},
 };
 
@@ -85,9 +93,20 @@ struct UserRow {
 )]
 pub async fn register_user(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(payload): Json<UserRegisterRequest>,
 ) -> AppResult<(StatusCode, Json<ApiResponse<UserRegisterResponse>>)> {
     payload.validate()?;
+
+    let client_ip = extract_client_ip(&headers, connect_info.as_ref());
+    check_rate_limit(
+        &state.redis,
+        &format!("rate_limit:register:ip:{client_ip}"),
+        10,
+        60_000,
+    )
+    .await?;
 
     let lowercase_email = payload.email.trim().to_lowercase();
 
@@ -131,7 +150,7 @@ pub async fn register_user(
         "#,
     )
     .bind(user.id)
-    .bind("USER_WALLET")
+    .bind(AccountType::UserWallet)
     .fetch_one(&mut *tx)
     .await
     .map_err(|e| match e {

@@ -109,7 +109,7 @@ pub async fn get_products(
     let limit = params.limit.unwrap_or(20).clamp(1, 100);
 
     let q_key = normalized_q.as_deref().unwrap_or("all");
-    let cache_version = get_products_cache_version(&state.redis).await;
+    let cache_version = get_products_cache_version();
     let cache_key = format!("products:v{cache_version}:q:{q_key}:c:{cursor}:l:{limit}");
 
     let payload: ProductListResponse = get_or_load(&state.redis, &cache_key, 30, || async {

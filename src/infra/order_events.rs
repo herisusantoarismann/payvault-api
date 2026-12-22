@@ -1,7 +1,8 @@
 use std::{
+    collections::HashMap,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::Duration,
 };
@@ -14,36 +15,71 @@ use uuid::Uuid;
 pub const ORDER_EVENTS_PREFIX: &str = "order:events:";
 pub const ORDER_EVENTS_PATTERN: &str = "order:events:*";
 const REDIS_PUBLISH_TIMEOUT: Duration = Duration::from_millis(250);
+const CHANNEL_CAPACITY: usize = 32;
 
-#[derive(Clone, Debug)]
-pub struct OrderBroadcastEvent {
-    pub order_id: Uuid,
-    pub payload: String,
-}
-
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct OrderEventHub {
-    sender: broadcast::Sender<OrderBroadcastEvent>,
+    channels: Arc<Mutex<HashMap<Uuid, broadcast::Sender<String>>>>,
 }
 
-impl Default for OrderEventHub {
-    fn default() -> Self {
-        Self::new(256)
+pub struct OrderSubscription {
+    order_id: Uuid,
+    hub: OrderEventHub,
+    rx: broadcast::Receiver<String>,
+}
+
+impl OrderSubscription {
+    pub async fn recv(&mut self) -> Result<String, broadcast::error::RecvError> {
+        self.rx.recv().await
+    }
+}
+
+impl Drop for OrderSubscription {
+    fn drop(&mut self) {
+        let mut map = self
+            .hub
+            .channels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(sender) = map.get(&self.order_id) {
+            if sender.receiver_count() == 0 {
+                map.remove(&self.order_id);
+            }
+        }
     }
 }
 
 impl OrderEventHub {
-    pub fn new(capacity: usize) -> Self {
-        let (sender, _) = broadcast::channel(capacity);
-        Self { sender }
-    }
+    pub fn subscribe(&self, order_id: Uuid) -> OrderSubscription {
+        let rx = {
+            let mut map = self
+                .channels
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let sender = map
+                .entry(order_id)
+                .or_insert_with(|| broadcast::channel(CHANNEL_CAPACITY).0);
+            sender.subscribe()
+        };
 
-    pub fn subscribe(&self) -> broadcast::Receiver<OrderBroadcastEvent> {
-        self.sender.subscribe()
+        OrderSubscription {
+            order_id,
+            hub: self.clone(),
+            rx,
+        }
     }
 
     pub fn publish_local(&self, order_id: Uuid, payload: String) {
-        let _ = self.sender.send(OrderBroadcastEvent { order_id, payload });
+        let sender = {
+            let map = self
+                .channels
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            map.get(&order_id).cloned()
+        };
+        if let Some(tx) = sender {
+            let _ = tx.send(payload);
+        }
     }
 }
 

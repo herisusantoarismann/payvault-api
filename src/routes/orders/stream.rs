@@ -72,7 +72,7 @@ pub async fn stream_order_status(
     .await?
     .ok_or_else(|| AppError::NotFound("Order not found".into()))?;
 
-    let mut broadcast_rx = state.order_events.subscribe();
+    let mut broadcast_rx = state.order_events.subscribe(order.id);
     let (tx, rx) = mpsc::channel::<String>(16);
 
     tokio::spawn(async move {
@@ -115,13 +115,13 @@ pub async fn stream_order_status(
                 _ = tx.closed() => break,
                 msg = broadcast_rx.recv() => {
                     match msg {
-                        Ok(event) if event.order_id == order.id => {
-                            let should_close = is_terminal_payload(&event.payload);
-                            if tx.send(event.payload).await.is_err() || should_close {
+                        Ok(payload) => {
+                            let should_close = is_terminal_payload(&payload);
+                            if tx.send(payload).await.is_err() || should_close {
                                 break;
                             }
                         }
-                        Ok(_) | Err(RecvError::Lagged(_)) => continue,
+                        Err(RecvError::Lagged(_)) => continue,
                         Err(RecvError::Closed) => break,
                     }
                 }

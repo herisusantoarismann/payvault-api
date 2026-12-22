@@ -5,12 +5,14 @@ use uuid::Uuid;
 
 use crate::{
     config::AppState,
+    domain::UserRole,
     error::AppError,
     routes::auth::{extract_cookie, Claims},
 };
 
 pub struct AuthUser {
     pub user_id: Uuid,
+    pub role: UserRole,
     pub jti: Uuid,
     pub exp: usize,
 }
@@ -28,7 +30,7 @@ impl FromRequestParts<AppState> for AuthUser {
 
         let token_data = decode::<Claims>(
             &access_token,
-            &DecodingKey::from_secret(state.jwt_access_secret.as_bytes()),
+            &DecodingKey::from_secret(state.config.jwt_access_secret.as_bytes()),
             &Validation::default(),
         )
         .map_err(|_| AppError::Unauthorized("Invalid or expired access token".into()))?;
@@ -59,6 +61,7 @@ impl FromRequestParts<AppState> for AuthUser {
 
         Ok(Self {
             user_id: token_data.claims.sub,
+            role: token_data.claims.role,
             jti: token_data.claims.jti,
             exp: token_data.claims.exp,
         })
@@ -80,24 +83,16 @@ impl FromRequestParts<AppState> for AdminUser {
     ) -> Result<Self, Self::Rejection> {
         let auth = AuthUser::from_request_parts(parts, state).await?;
 
-        let role: Option<String> =
-            sqlx::query_scalar("SELECT role FROM users WHERE id = $1 AND deleted_at IS NULL")
-                .bind(auth.user_id)
-                .fetch_optional(&state.db)
-                .await?;
-
-        match role.as_deref() {
-            Some("ADMIN") => Ok(Self {
-                user_id: auth.user_id,
-                jti: auth.jti,
-                exp: auth.exp,
-            }),
-            Some(_) => Err(AppError::Forbidden(
+        if auth.role != UserRole::Admin {
+            return Err(AppError::Forbidden(
                 "Access denied: admin privileges required".into(),
-            )),
-            None => Err(AppError::Unauthorized(
-                "Account is inactive or has been deleted".into(),
-            )),
+            ));
         }
+
+        Ok(Self {
+            user_id: auth.user_id,
+            jti: auth.jti,
+            exp: auth.exp,
+        })
     }
 }

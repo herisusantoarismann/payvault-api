@@ -1,9 +1,11 @@
 pub mod config;
+pub mod domain;
 pub mod error;
 pub mod infra;
 pub mod middleware;
 pub mod response;
 pub mod routes;
+pub mod services;
 
 use std::time::Duration;
 
@@ -27,7 +29,7 @@ use crate::{
 #[derive(OpenApi)]
 #[openapi(
     paths(routes::health::healthz, routes::health::readyz, routes::auth::register_user, routes::auth::login_user, routes::auth::refresh_token, routes::auth::logout_user, routes::users::delete_user, routes::products::get_products, routes::products::update_product_price, routes::mock_gateway::mock_charge, routes::mock_gateway::mock_status, routes::orders::checkout_products, routes::orders::list_orders, routes::orders::cancel_order, routes::orders::stream_order_status, routes::wallet::wallet, routes::wallet::transfer, routes::webhooks::payment_webhook),
-    components(schemas(routes::health::HealthResponse, routes::health::ReadyResponse, routes::auth::UserRegisterRequest, routes::auth::UserRegisterResponse, routes::auth::AccountResponse, routes::auth::UserLoginRequest, routes::products::ProductItem, routes::products::ProductListResponse, routes::products::UpdateProductPriceRequest, routes::mock_gateway::MockChargeRequest, routes::mock_gateway::MockChargeResponse, routes::mock_gateway::MockStatusResponse, routes::orders::OrderStatus, routes::orders::ProductCheckoutItem, routes::orders::ProductCheckoutRequest, routes::orders::ProductCheckoutItemResponse, routes::orders::ProductCheckoutResponse, routes::orders::OrderItemDetail, routes::orders::OrderListItem, routes::orders::OrderListResponse, routes::orders::CancelOrderResponse, routes::wallet::LedgerEntryItem, routes::wallet::WalletResponse, routes::wallet::TransferRequest, routes::wallet::TransferResponse, routes::webhooks::PaymentWebhookEvent, routes::webhooks::PaymentWebhookPayload)),
+    components(schemas(domain::UserRole, domain::AccountType, domain::EntryType, domain::OutboxStatus, domain::OutboxTier, routes::health::HealthResponse, routes::health::ReadyResponse, routes::auth::UserRegisterRequest, routes::auth::UserRegisterResponse, routes::auth::AccountResponse, routes::auth::UserLoginRequest, routes::products::ProductItem, routes::products::ProductListResponse, routes::products::UpdateProductPriceRequest, routes::mock_gateway::MockChargeRequest, routes::mock_gateway::MockChargeResponse, routes::mock_gateway::MockStatusResponse, routes::orders::OrderStatus, routes::orders::ProductCheckoutItem, routes::orders::ProductCheckoutRequest, routes::orders::ProductCheckoutItemResponse, routes::orders::ProductCheckoutResponse, routes::orders::OrderItemDetail, routes::orders::OrderListItem, routes::orders::OrderListResponse, routes::orders::CancelOrderResponse, routes::wallet::LedgerEntryItem, routes::wallet::WalletResponse, routes::wallet::TransferRequest, routes::wallet::TransferResponse, routes::webhooks::PaymentWebhookEvent, routes::webhooks::PaymentWebhookPayload)),
     tags(
         (name = "Health", description = "Liveness probes"),
         (name = "Ready", description = "Readiness probes"),
@@ -45,6 +47,7 @@ pub struct ApiDoc;
 /// Builds the main Axum application [`Router`] with API routes, middleware, and Swagger UI.
 pub fn build_app(state: AppState) -> Router {
     let origin = state
+        .config
         .allowed_origin
         .parse::<HeaderValue>()
         .unwrap_or_else(|_| HeaderValue::from_static("http://localhost:3000"));
@@ -70,7 +73,7 @@ pub fn build_app(state: AppState) -> Router {
         ])
         .expose_headers([header::ETAG, HeaderName::from_static("x-request-id")]);
 
-    let enable_mock_gateway = state.enable_mock_gateway;
+    let enable_mock_gateway = state.config.enable_mock_gateway;
 
     // Standard HTTP routes get a 15-second request timeout.
     let mut api_routes = Router::new()

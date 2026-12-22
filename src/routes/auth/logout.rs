@@ -40,13 +40,13 @@ pub async fn logout_user(
 
     let access_token_data = decode::<Claims>(
         &access_token,
-        &DecodingKey::from_secret(state.jwt_access_secret.as_bytes()),
+        &DecodingKey::from_secret(state.config.jwt_access_secret.as_bytes()),
         &Validation::default(),
     )
     .map_err(|_| AppError::Unauthorized("Invalid or expired session token".into()))?;
     let refresh_token_data = decode::<RefreshClaims>(
         &refresh_token,
-        &DecodingKey::from_secret(state.jwt_refresh_secret.as_bytes()),
+        &DecodingKey::from_secret(state.config.jwt_refresh_secret.as_bytes()),
         &Validation::default(),
     )
     .map_err(|_| AppError::Unauthorized("Invalid or expired session token".into()))?;
