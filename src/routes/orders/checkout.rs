@@ -362,7 +362,7 @@ pub async fn checkout_products(
             if can_compensate {
                 let mut tx = state.db.begin().await?;
 
-                sqlx::query(
+                let compensated = sqlx::query(
                     r#"
                         UPDATE orders
                         SET status = $1, version = version + 1, updated_at = NOW()
@@ -373,13 +373,23 @@ pub async fn checkout_products(
                 .bind(order_id)
                 .bind(OrderStatus::CreatingPayment)
                 .execute(&mut *tx)
-                .await?;
+                .await?
+                .rows_affected()
+                    == 1;
 
-                restore_order_stock(&mut tx, order_id).await?;
-                tx.commit().await?;
+                if compensated {
+                    restore_order_stock(&mut tx, order_id).await?;
+                    tx.commit().await?;
 
-                invalidate_products(&state.redis).await;
-                mark_idempotency_failed(&state, &scoped_idem_key).await;
+                    invalidate_products(&state.redis).await;
+                    mark_idempotency_failed(&state, &scoped_idem_key).await;
+                } else {
+                    // A webhook (or the reconciler) already finalized this order: it restored
+                    // the stock and resolved the idempotency key, so restoring again would
+                    // double-count stock. Only release our Redis lock.
+                    tx.rollback().await?;
+                    clear_redis_idempotency_lock(&state.redis, &scoped_idem_key).await;
+                }
             } else {
                 tracing::warn!(
                     order_id = %order_id,
