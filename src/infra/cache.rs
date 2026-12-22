@@ -219,7 +219,10 @@ pub fn spawn_l1_invalidation_listener(redis_url: String, shutdown: Arc<AtomicBoo
             }
 
             backoff_secs = 1;
-            tracing::info!(channel = PRODUCTS_INVALIDATION_CHANNEL, "L1 cache invalidation listener subscribed");
+            tracing::info!(
+                channel = PRODUCTS_INVALIDATION_CHANNEL,
+                "L1 cache invalidation listener subscribed"
+            );
 
             let mut stream = pubsub.on_message();
             loop {

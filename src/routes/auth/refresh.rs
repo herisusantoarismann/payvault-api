@@ -52,10 +52,9 @@ pub async fn refresh_token(
     AppendHeaders<[(axum::http::HeaderName, String); 2]>,
     Json<MessageResponse>,
 )> {
-    let refresh_token = extract_cookie(&headers, "refresh_token")
-        .ok_or_else(|| {
-            AppError::Unauthorized("Refresh token is missing, please log in again".into())
-        })?;
+    let refresh_token = extract_cookie(&headers, "refresh_token").ok_or_else(|| {
+        AppError::Unauthorized("Refresh token is missing, please log in again".into())
+    })?;
 
     let token_data = decode::<RefreshClaims>(
         &refresh_token,

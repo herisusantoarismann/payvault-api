@@ -168,9 +168,14 @@ async fn reconcile_stale_orders(state: &AppState) -> Result<usize, sqlx::Error> 
 
     for order in stale_orders {
         // 2. Check payment gateway status OUTSIDE any DB transaction.
-        let status_url = format!("{}/{}", state.payment_gateway_status_url.trim_end_matches('/'), order.id);
+        let status_url = format!(
+            "{}/{}",
+            state.payment_gateway_status_url.trim_end_matches('/'),
+            order.id
+        );
         let gw_status = match state.http.get(&status_url).send().await {
-            Ok(resp) if resp.status().is_success() => match resp.json::<MockStatusResponse>().await {
+            Ok(resp) if resp.status().is_success() => match resp.json::<MockStatusResponse>().await
+            {
                 Ok(body) => body.status.to_uppercase(),
                 Err(err) => {
                     tracing::warn!(order_id = %order.id, error = %err, "Invalid gateway status JSON, skipping reconciliation");
@@ -253,11 +258,12 @@ async fn reconcile_stale_orders(state: &AppState) -> Result<usize, sqlx::Error> 
                 updated_events.push((order.id, OrderStatus::Paid));
             }
             "FAILED" | "EXPIRED" | "NOT_FOUND" => {
-                let status_enum = if gw_status == "FAILED" || current_status == OrderStatus::CreatingPayment {
-                    OrderStatus::Failed
-                } else {
-                    OrderStatus::Expired
-                };
+                let status_enum =
+                    if gw_status == "FAILED" || current_status == OrderStatus::CreatingPayment {
+                        OrderStatus::Failed
+                    } else {
+                        OrderStatus::Expired
+                    };
 
                 sqlx::query(
                     r#"

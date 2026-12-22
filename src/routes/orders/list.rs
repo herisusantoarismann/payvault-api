@@ -166,9 +166,7 @@ pub async fn list_orders(
     }
 
     let next_cursor = if has_more {
-        order_list
-            .last()
-            .map(|o| encode_cursor(o.created_at, o.id))
+        order_list.last().map(|o| encode_cursor(o.created_at, o.id))
     } else {
         None
     };

@@ -31,14 +31,12 @@ pub async fn logout_user(
     AppendHeaders<[(HeaderName, String); 2]>,
     Json<MessageResponse>,
 )> {
-    let access_token = extract_cookie(&headers, "access_token")
-        .ok_or_else(|| {
-            AppError::Unauthorized("Authentication required: missing access token".into())
-        })?;
-    let refresh_token = extract_cookie(&headers, "refresh_token")
-        .ok_or_else(|| {
-            AppError::Unauthorized("Authentication required: missing refresh token".into())
-        })?;
+    let access_token = extract_cookie(&headers, "access_token").ok_or_else(|| {
+        AppError::Unauthorized("Authentication required: missing access token".into())
+    })?;
+    let refresh_token = extract_cookie(&headers, "refresh_token").ok_or_else(|| {
+        AppError::Unauthorized("Authentication required: missing refresh token".into())
+    })?;
 
     let access_token_data = decode::<Claims>(
         &access_token,

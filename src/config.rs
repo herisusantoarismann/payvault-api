@@ -40,8 +40,8 @@ impl AppState {
             .unwrap_or_else(|_| format!("http://{app_host}:{app_port}/mock/gateway/charge"));
         let payment_gateway_status_url = std::env::var("PAYMENT_GATEWAY_STATUS_URL")
             .unwrap_or_else(|_| format!("http://{app_host}:{app_port}/mock/gateway/status"));
-        let allowed_origin = std::env::var("ALLOWED_ORIGIN")
-            .unwrap_or_else(|_| "http://localhost:3000".to_string());
+        let allowed_origin =
+            std::env::var("ALLOWED_ORIGIN").unwrap_or_else(|_| "http://localhost:3000".to_string());
         let enable_mock_gateway = std::env::var("ENABLE_MOCK_GATEWAY")
             .ok()
             .and_then(|v| match v.trim().to_ascii_lowercase().as_str() {

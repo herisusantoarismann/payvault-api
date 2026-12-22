@@ -27,8 +27,9 @@ fn validate_password(password: &str) -> Result<(), ValidationError> {
         Ok(())
     } else {
         let mut err = ValidationError::new("weak_password");
-        err.message =
-            Some("Password must include uppercase, lowercase, a number, and a special character".into());
+        err.message = Some(
+            "Password must include uppercase, lowercase, a number, and a special character".into(),
+        );
         Err(err)
     }
 }

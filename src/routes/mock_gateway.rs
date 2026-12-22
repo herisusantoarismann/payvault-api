@@ -121,6 +121,9 @@ mod tests {
         .err()
         .expect("fail mode should return error");
 
-        assert_eq!(err.into_response().status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            err.into_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 }

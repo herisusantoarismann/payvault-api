@@ -77,7 +77,11 @@ pub async fn publish_order_event(
     }
 }
 
-pub fn spawn_order_event_listener(redis_url: String, hub: OrderEventHub, shutdown: Arc<AtomicBool>) {
+pub fn spawn_order_event_listener(
+    redis_url: String,
+    hub: OrderEventHub,
+    shutdown: Arc<AtomicBool>,
+) {
     tokio::spawn(async move {
         let mut backoff_secs = 1u64;
         while !shutdown.load(Ordering::Relaxed) {

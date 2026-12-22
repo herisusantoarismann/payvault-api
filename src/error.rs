@@ -98,11 +98,9 @@ impl IntoResponse for AppError {
             AppError::Forbidden(msg) => (StatusCode::FORBIDDEN, "FORBIDDEN", msg),
             AppError::NotFound(msg) => (StatusCode::NOT_FOUND, "NOT_FOUND", msg),
             AppError::Conflict(msg) => (StatusCode::CONFLICT, "CONFLICT", msg),
-            AppError::PreconditionFailed(msg) => (
-                StatusCode::PRECONDITION_FAILED,
-                "PRECONDITION_FAILED",
-                msg,
-            ),
+            AppError::PreconditionFailed(msg) => {
+                (StatusCode::PRECONDITION_FAILED, "PRECONDITION_FAILED", msg)
+            }
             AppError::UnprocessableEntity(msg) => (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "UNPROCESSABLE_ENTITY",
@@ -113,11 +111,9 @@ impl IntoResponse for AppError {
                 "TOO_MANY_REQUESTS",
                 "Too many requests, please try again later".to_string(),
             ),
-            AppError::ServiceUnavailable(msg) => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "SERVICE_UNAVAILABLE",
-                msg,
-            ),
+            AppError::ServiceUnavailable(msg) => {
+                (StatusCode::SERVICE_UNAVAILABLE, "SERVICE_UNAVAILABLE", msg)
+            }
             AppError::Database(err) => {
                 if matches!(err, sqlx::Error::RowNotFound) {
                     (

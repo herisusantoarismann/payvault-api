@@ -71,11 +71,7 @@ pub async fn delete_user(
     let remaining_ttl = auth.exp.saturating_sub(now);
     if remaining_ttl > 0 {
         let _: () = redis_conn
-            .set_ex(
-                format!("blacklist:{}", auth.jti),
-                "1",
-                remaining_ttl as u64,
-            )
+            .set_ex(format!("blacklist:{}", auth.jti), "1", remaining_ttl as u64)
             .await
             .map_err(|e| AppError::Internal(e.to_string()))?;
     }

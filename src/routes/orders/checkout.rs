@@ -7,9 +7,9 @@ use std::{
 };
 
 use axum::{
+    extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
-    extract::State,
     Json,
 };
 use serde::{Deserialize, Serialize};
@@ -43,7 +43,11 @@ pub struct ProductCheckoutItem {
     #[schema(example = 17)]
     pub product_id: i32,
 
-    #[validate(range(min = 1, max = 1000, message = "Item quantity must be between 1 and 1000"))]
+    #[validate(range(
+        min = 1,
+        max = 1000,
+        message = "Item quantity must be between 1 and 1000"
+    ))]
     #[schema(example = 2)]
     pub qty: i32,
 }
@@ -331,10 +335,12 @@ pub async fn checkout_products(
 
             let final_status = match updated_status {
                 Some(status) => status,
-                None => sqlx::query_scalar("SELECT status FROM orders WHERE id = $1")
-                    .bind(order_id)
-                    .fetch_one(&mut *tx)
-                    .await?,
+                None => {
+                    sqlx::query_scalar("SELECT status FROM orders WHERE id = $1")
+                        .bind(order_id)
+                        .fetch_one(&mut *tx)
+                        .await?
+                }
             };
 
             let checkout_response = ProductCheckoutResponse {
@@ -349,15 +355,16 @@ pub async fn checkout_products(
                 AppError::Internal(format!("Failed to serialize checkout response: {e}"))
             })?;
 
-            complete_idempotency_key(&mut tx, &scoped_idem_key, status_code, &response_json).await?;
+            complete_idempotency_key(&mut tx, &scoped_idem_key, status_code, &response_json)
+                .await?;
             tx.commit().await?;
             clear_redis_idempotency_lock(&state.redis, &scoped_idem_key).await;
 
             Ok((status_code, Json(envelope)).into_response())
         }
         Err(err) => {
-            let can_compensate =
-                !request_dispatched.load(Ordering::SeqCst) || definite_reject.load(Ordering::SeqCst);
+            let can_compensate = !request_dispatched.load(Ordering::SeqCst)
+                || definite_reject.load(Ordering::SeqCst);
 
             if can_compensate {
                 let mut tx = state.db.begin().await?;

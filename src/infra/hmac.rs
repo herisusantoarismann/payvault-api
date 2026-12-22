@@ -35,7 +35,8 @@ mod tests {
     #[test]
     fn valid_signature_passes_verification() {
         let secret = b"test-secret-key";
-        let payload = br#"{"order_id":"11111111-1111-1111-1111-111111111111","event":"PAID","amount":50000}"#;
+        let payload =
+            br#"{"order_id":"11111111-1111-1111-1111-111111111111","event":"PAID","amount":50000}"#;
         let sig = sign_hmac_sha256(secret, payload);
         assert!(verify_hmac_sha256(secret, payload, &sig));
     }
@@ -46,7 +47,11 @@ mod tests {
         let payload = br#"{"event":"PAID","amount":50000}"#;
         let sig = sign_hmac_sha256(secret, payload);
 
-        assert!(!verify_hmac_sha256(secret, br#"{"event":"PAID","amount":1}"#, &sig));
+        assert!(!verify_hmac_sha256(
+            secret,
+            br#"{"event":"PAID","amount":1}"#,
+            &sig
+        ));
         assert!(!verify_hmac_sha256(b"other-secret", payload, &sig));
         assert!(!verify_hmac_sha256(secret, payload, "not-valid-hex"));
         assert!(!verify_hmac_sha256(secret, payload, "abcd"));

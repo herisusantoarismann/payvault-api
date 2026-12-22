@@ -7,9 +7,7 @@ use std::sync::{
 use payvault_api::{
     build_app,
     config::AppState,
-    infra::{
-        cache::spawn_l1_invalidation_listener, order_events::spawn_order_event_listener,
-    },
+    infra::{cache::spawn_l1_invalidation_listener, order_events::spawn_order_event_listener},
 };
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;

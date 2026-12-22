@@ -22,10 +22,9 @@ impl FromRequestParts<AppState> for AuthUser {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let access_token = extract_cookie(&parts.headers, "access_token")
-            .ok_or_else(|| {
-                AppError::Unauthorized("Authentication required: missing access token".into())
-            })?;
+        let access_token = extract_cookie(&parts.headers, "access_token").ok_or_else(|| {
+            AppError::Unauthorized("Authentication required: missing access token".into())
+        })?;
 
         let token_data = decode::<Claims>(
             &access_token,
