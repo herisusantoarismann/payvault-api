@@ -115,7 +115,10 @@ impl CircuitBreaker {
                 if opened_at.elapsed() >= self.open_timeout {
                     inner.state = CircuitState::HalfOpen;
                     inner.half_open_in_flight = false;
-                    tracing::info!(breaker = self.name, "Circuit breaker transitioning Open -> HalfOpen");
+                    tracing::info!(
+                        breaker = self.name,
+                        "Circuit breaker transitioning Open -> HalfOpen"
+                    );
                 }
             }
         }
@@ -173,7 +176,7 @@ impl CircuitBreaker {
             inner.opened_at = Some(Instant::now());
             tracing::warn!(
                 breaker = self.name,
-                "Half-Open probe gagal, circuit breaker kembali Open"
+                "Half-Open probe failed, circuit breaker returning to Open"
             );
             return;
         }
@@ -186,17 +189,14 @@ impl CircuitBreaker {
                 breaker = self.name,
                 failures = inner.failure_count,
                 cooldown_secs = self.open_timeout.as_secs(),
-                "Threshold tercapai, circuit breaker Open"
+                "Failure threshold reached, circuit breaker Open"
             );
         }
     }
 }
 
 fn is_upstream_failure(err: &AppError) -> bool {
-    matches!(
-        err,
-        AppError::ServiceUnavailable(_) | AppError::Internal(_)
-    )
+    matches!(err, AppError::ServiceUnavailable(_) | AppError::Internal(_))
 }
 
 #[cfg(test)]
