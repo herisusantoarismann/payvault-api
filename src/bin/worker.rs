@@ -27,6 +27,8 @@ use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
 const MAX_OUTBOX_ATTEMPTS: i32 = 5;
+const OUTBOX_BATCH_SIZE: i64 = 10;
+const OUTBOX_LEASE_SECS: f64 = 30.0;
 const OUTBOX_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const CRON_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -53,97 +55,152 @@ fn compute_backoff_secs(attempts: i32, jitter_seed: u64) -> f64 {
     (base + jitter) as f64
 }
 
-async fn process_outbox_batch(state: &AppState) -> Result<usize, sqlx::Error> {
-    let mut tx = state.db.begin().await?;
+fn dispatch_outbox_event(event: &OutboxEventRow) -> Result<(), &'static str> {
+    let should_fail = event
+        .payload
+        .get("simulate_fail")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
-    let events = sqlx::query_as::<_, OutboxEventRow>(
-        r#"
-            SELECT id, event_type, payload, queue_tier, attempts
-            FROM outbox_events
-            WHERE status = 'PENDING' AND next_retry_at <= NOW()
-            ORDER BY CASE WHEN queue_tier = 'critical' THEN 0 ELSE 1 END ASC, created_at ASC
-            LIMIT 10
-            FOR UPDATE SKIP LOCKED
-        "#,
-    )
-    .fetch_all(&mut *tx)
-    .await?;
-
-    let count = events.len();
-    for event in events {
-        let should_fail = event
-            .payload
-            .get("simulate_fail")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-
-        if should_fail {
-            let next_attempts = event.attempts + 1;
-            if next_attempts >= MAX_OUTBOX_ATTEMPTS {
-                sqlx::query(
-                    r#"
-                        UPDATE outbox_events
-                        SET status = 'DEAD', attempts = $1
-                        WHERE id = $2
-                    "#,
-                )
-                .bind(next_attempts)
-                .bind(event.id)
-                .execute(&mut *tx)
-                .await?;
-                tracing::error!(
-                    event_id = %event.id,
-                    event_type = %event.event_type,
-                    queue_tier = %event.queue_tier,
-                    attempts = next_attempts,
-                    "Outbox event moved to DEAD (DLQ)"
-                );
-            } else {
-                let jitter_seed = Uuid::new_v4().as_u128() as u64;
-                let backoff_secs = compute_backoff_secs(next_attempts, jitter_seed);
-                sqlx::query(
-                    r#"
-                        UPDATE outbox_events
-                        SET attempts = $1,
-                            next_retry_at = NOW() + make_interval(secs => $2)
-                        WHERE id = $3
-                    "#,
-                )
-                .bind(next_attempts)
-                .bind(backoff_secs)
-                .bind(event.id)
-                .execute(&mut *tx)
-                .await?;
-                tracing::warn!(
-                    event_id = %event.id,
-                    event_type = %event.event_type,
-                    attempts = next_attempts,
-                    backoff_secs,
-                    "Outbox event failed, scheduled retry"
-                );
-            }
-            continue;
-        }
-
-        tracing::info!(
-            event_id = %event.id,
-            event_type = %event.event_type,
-            queue_tier = %event.queue_tier,
-            "Outbox event processed"
-        );
-        sqlx::query(
-            r#"
-                UPDATE outbox_events
-                SET status = 'SENT', attempts = attempts + 1
-                WHERE id = $1
-            "#,
-        )
-        .bind(event.id)
-        .execute(&mut *tx)
-        .await?;
+    if should_fail {
+        return Err("simulated failure");
     }
 
-    tx.commit().await?;
+    tracing::info!(
+        event_id = %event.id,
+        event_type = %event.event_type,
+        queue_tier = %event.queue_tier,
+        attempts = event.attempts,
+        "Outbox event processed"
+    );
+    Ok(())
+}
+
+async fn claim_outbox_batch(state: &AppState) -> Result<Vec<OutboxEventRow>, sqlx::Error> {
+    let mut events = sqlx::query_as::<_, OutboxEventRow>(
+        r#"
+            WITH claimed AS (
+                SELECT id
+                FROM outbox_events
+                WHERE status = 'PENDING' AND next_retry_at <= NOW()
+                ORDER BY CASE WHEN queue_tier = 'critical' THEN 0 ELSE 1 END ASC, created_at ASC
+                LIMIT $1
+                FOR UPDATE SKIP LOCKED
+            )
+            UPDATE outbox_events o
+            SET attempts = o.attempts + 1,
+                next_retry_at = NOW() + make_interval(secs => $2)
+            FROM claimed
+            WHERE o.id = claimed.id
+            RETURNING o.id, o.event_type, o.payload, o.queue_tier, o.attempts
+        "#,
+    )
+    .bind(OUTBOX_BATCH_SIZE)
+    .bind(OUTBOX_LEASE_SECS)
+    .fetch_all(&state.db)
+    .await?;
+
+    events.sort_by_key(|e| if e.queue_tier == "critical" { 0 } else { 1 });
+    Ok(events)
+}
+
+async fn process_outbox_batch(state: &AppState) -> Result<usize, sqlx::Error> {
+    let events = claim_outbox_batch(state).await?;
+    let count = events.len();
+
+    for event in events {
+        match dispatch_outbox_event(&event) {
+            Ok(()) => {
+                let updated = sqlx::query(
+                    r#"
+                        UPDATE outbox_events
+                        SET status = 'SENT'
+                        WHERE id = $1 AND status = 'PENDING' AND attempts = $2
+                    "#,
+                )
+                .bind(event.id)
+                .bind(event.attempts)
+                .execute(&state.db)
+                .await?
+                .rows_affected();
+
+                if updated == 0 {
+                    tracing::warn!(
+                        event_id = %event.id,
+                        attempts = event.attempts,
+                        "Outbox lease lost before marking SENT"
+                    );
+                }
+            }
+            Err(reason) => {
+                if event.attempts >= MAX_OUTBOX_ATTEMPTS {
+                    let updated = sqlx::query(
+                        r#"
+                            UPDATE outbox_events
+                            SET status = 'DEAD'
+                            WHERE id = $1 AND status = 'PENDING' AND attempts = $2
+                        "#,
+                    )
+                    .bind(event.id)
+                    .bind(event.attempts)
+                    .execute(&state.db)
+                    .await?
+                    .rows_affected();
+
+                    if updated > 0 {
+                        tracing::error!(
+                            event_id = %event.id,
+                            event_type = %event.event_type,
+                            queue_tier = %event.queue_tier,
+                            attempts = event.attempts,
+                            reason,
+                            "Outbox event moved to DEAD (DLQ)"
+                        );
+                    } else {
+                        tracing::warn!(
+                            event_id = %event.id,
+                            attempts = event.attempts,
+                            "Outbox lease lost before marking DEAD"
+                        );
+                    }
+                } else {
+                    let jitter_seed = Uuid::new_v4().as_u128() as u64;
+                    let backoff_secs = compute_backoff_secs(event.attempts, jitter_seed);
+                    let updated = sqlx::query(
+                        r#"
+                            UPDATE outbox_events
+                            SET next_retry_at = NOW() + make_interval(secs => $1)
+                            WHERE id = $2 AND status = 'PENDING' AND attempts = $3
+                        "#,
+                    )
+                    .bind(backoff_secs)
+                    .bind(event.id)
+                    .bind(event.attempts)
+                    .execute(&state.db)
+                    .await?
+                    .rows_affected();
+
+                    if updated > 0 {
+                        tracing::warn!(
+                            event_id = %event.id,
+                            event_type = %event.event_type,
+                            attempts = event.attempts,
+                            backoff_secs,
+                            reason,
+                            "Outbox event failed, scheduled retry"
+                        );
+                    } else {
+                        tracing::warn!(
+                            event_id = %event.id,
+                            attempts = event.attempts,
+                            "Outbox lease lost before scheduling retry"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     Ok(count)
 }
 
