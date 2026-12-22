@@ -17,6 +17,8 @@ pub struct AppState {
     pub webhook_hmac_secret: String,
     pub http: reqwest::Client,
     pub payment_gateway_url: String,
+    pub payment_gateway_status_url: String,
+    pub allowed_origin: String,
     pub gateway_cb: CircuitBreaker,
 }
 
@@ -34,6 +36,10 @@ impl AppState {
         let app_port = std::env::var("APP_PORT").unwrap_or_else(|_| "8080".to_string());
         let payment_gateway_url = std::env::var("PAYMENT_GATEWAY_URL")
             .unwrap_or_else(|_| format!("http://{app_host}:{app_port}/mock/gateway/charge"));
+        let payment_gateway_status_url = std::env::var("PAYMENT_GATEWAY_STATUS_URL")
+            .unwrap_or_else(|_| format!("http://{app_host}:{app_port}/mock/gateway/status"));
+        let allowed_origin = std::env::var("ALLOWED_ORIGIN")
+            .unwrap_or_else(|_| "http://localhost:3000".to_string());
 
         let db = PgPoolOptions::new()
             .max_connections(db_max_connections)
@@ -59,6 +65,8 @@ impl AppState {
             webhook_hmac_secret,
             http,
             payment_gateway_url,
+            payment_gateway_status_url,
+            allowed_origin,
             gateway_cb,
         })
     }

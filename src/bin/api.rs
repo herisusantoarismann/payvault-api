@@ -4,7 +4,9 @@ use std::sync::{
     Arc,
 };
 
-use payvault_api::{build_app, config::AppState};
+use payvault_api::{
+    build_app, config::AppState, infra::cache::spawn_l1_invalidation_listener,
+};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
@@ -14,6 +16,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     dotenvy::dotenv().ok();
 
     tracing_subscriber::fmt()
+        .json()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
@@ -24,6 +27,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
     let state = AppState::from_env().await?;
     let shutdown_flag = state.is_shutting_down.clone();
+
+    spawn_l1_invalidation_listener(state.redis_url.clone(), shutdown_flag.clone());
 
     let listener = TcpListener::bind(addr).await?;
     tracing::info!("API server listening on http://{addr}");
@@ -37,11 +42,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn shutdown_signal(shutdown_flag: Arc<AtomicBool>) {
-    if let Err(err) = tokio::signal::ctrl_c().await {
-        tracing::error!("Failed to install Ctrl+C handler: {err}");
-        return;
-    }
-    shutdown_flag.store(true, Ordering::SeqCst);
+    let ctrl_c = async {
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            tracing::error!("Failed to install Ctrl+C handler: {err}");
+        }
+    };
 
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(err) => {
+                tracing::error!("Failed to install SIGTERM handler: {err}");
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+
+    shutdown_flag.store(true, Ordering::SeqCst);
     tracing::info!("Shutdown signal received, stopping server...");
 }

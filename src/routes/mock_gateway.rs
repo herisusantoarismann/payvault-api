@@ -1,10 +1,33 @@
-use axum::Json;
+use axum::{extract::Path, Json};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
+
+#[derive(Deserialize, Serialize, ToSchema)]
+pub struct MockStatusResponse {
+    pub order_id: Uuid,
+    /// Simulated status: "PAID", "EXPIRED", "FAILED", or "WAITING_PAYMENT".
+    pub status: String,
+}
+
+#[utoipa::path(
+    get,
+    path = "/mock/gateway/status/{order_id}",
+    tag = "Mock Gateway",
+    params(
+        ("order_id" = Uuid, Path, description = "Order ID to check at the mock payment gateway")
+    ),
+    responses(
+        (status = 200, description = "Current order status at mock gateway", body = MockStatusResponse)
+    )
+)]
+pub async fn mock_status(Path(order_id): Path<Uuid>) -> AppResult<Json<MockStatusResponse>> {
+    let status = std::env::var("MOCK_GATEWAY_STATUS").unwrap_or_else(|_| "EXPIRED".to_string());
+    Ok(Json(MockStatusResponse { order_id, status }))
+}
 
 #[derive(Deserialize, ToSchema)]
 pub struct MockChargeRequest {
