@@ -32,10 +32,29 @@ struct OrderStockItemRow {
 }
 
 pub fn is_terminal_order_status(status: OrderStatus) -> bool {
-    matches!(
-        status,
-        OrderStatus::Paid | OrderStatus::Failed | OrderStatus::Cancelled | OrderStatus::Expired
-    )
+    status.is_terminal()
+}
+
+impl OrderStatus {
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Paid | Self::Failed | Self::Cancelled | Self::Expired
+        )
+    }
+
+    pub fn can_transition_to(self, next: Self) -> bool {
+        matches!(
+            (self, next),
+            (
+                Self::CreatingPayment,
+                Self::WaitingPayment | Self::Paid | Self::Failed | Self::Expired
+            ) | (
+                Self::WaitingPayment,
+                Self::Paid | Self::Failed | Self::Cancelled | Self::Expired
+            )
+        )
+    }
 }
 
 pub async fn restore_order_stock(
@@ -69,4 +88,48 @@ pub async fn restore_order_stock(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn order_state_machine_allows_valid_transitions() {
+        use OrderStatus::*;
+
+        assert!(CreatingPayment.can_transition_to(WaitingPayment));
+        assert!(CreatingPayment.can_transition_to(Paid));
+        assert!(CreatingPayment.can_transition_to(Failed));
+        assert!(CreatingPayment.can_transition_to(Expired));
+
+        assert!(WaitingPayment.can_transition_to(Paid));
+        assert!(WaitingPayment.can_transition_to(Failed));
+        assert!(WaitingPayment.can_transition_to(Cancelled));
+        assert!(WaitingPayment.can_transition_to(Expired));
+    }
+
+    #[test]
+    fn order_state_machine_rejects_invalid_and_terminal_transitions() {
+        use OrderStatus::*;
+
+        assert!(!CreatingPayment.can_transition_to(Cancelled));
+        assert!(!CreatingPayment.can_transition_to(CreatingPayment));
+        assert!(!WaitingPayment.can_transition_to(CreatingPayment));
+        assert!(!WaitingPayment.can_transition_to(WaitingPayment));
+
+        for terminal in [Paid, Failed, Cancelled, Expired] {
+            assert!(terminal.is_terminal());
+            for next in [
+                CreatingPayment,
+                WaitingPayment,
+                Paid,
+                Failed,
+                Cancelled,
+                Expired,
+            ] {
+                assert!(!terminal.can_transition_to(next));
+            }
+        }
+    }
 }

@@ -270,7 +270,7 @@ async fn reconcile_stale_orders(state: &AppState) -> Result<usize, sqlx::Error> 
         };
 
         match gw_status.as_str() {
-            "PAID" => {
+            "PAID" if current_status.can_transition_to(OrderStatus::Paid) => {
                 sqlx::query(
                     r#"
                         UPDATE orders
@@ -321,6 +321,11 @@ async fn reconcile_stale_orders(state: &AppState) -> Result<usize, sqlx::Error> 
                     } else {
                         OrderStatus::Expired
                     };
+
+                if !current_status.can_transition_to(status_enum) {
+                    tx.rollback().await?;
+                    continue;
+                }
 
                 sqlx::query(
                     r#"

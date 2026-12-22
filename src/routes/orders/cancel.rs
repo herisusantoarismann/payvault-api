@@ -100,7 +100,7 @@ pub async fn cancel_order(
     .await?
     .ok_or_else(|| AppError::NotFound("Order not found".into()))?;
 
-    if order.status != OrderStatus::WaitingPayment {
+    if !order.status.can_transition_to(OrderStatus::Cancelled) {
         return Err(AppError::Conflict(
             "Order cannot be cancelled in its current status".into(),
         ));

@@ -103,19 +103,20 @@ pub async fn payment_webhook(
         return Ok(ApiResponse::ok_message("Already processed"));
     }
 
-    if !matches!(
-        order.status,
-        OrderStatus::WaitingPayment | OrderStatus::CreatingPayment
-    ) {
+    let target_status = match payload.event {
+        PaymentWebhookEvent::Paid => OrderStatus::Paid,
+        PaymentWebhookEvent::Failed => OrderStatus::Failed,
+        PaymentWebhookEvent::Expired => OrderStatus::Expired,
+    };
+
+    if !order.status.can_transition_to(target_status) {
         return Err(AppError::Conflict(
             "Order cannot transition from its current status".into(),
         ));
     }
 
-    // A checkout whose gateway call was ambiguous leaves its idempotency key PROCESSING.
-    // Resolve it here too, otherwise retries with that key would get 409 until it expires.
-    let (next_status, restored_stock, resolved_keys) = match payload.event {
-        PaymentWebhookEvent::Paid => {
+    let (next_status, restored_stock, resolved_keys) = match target_status {
+        OrderStatus::Paid => {
             if payload.amount != order.total_amount {
                 return Err(AppError::BadRequest("Payment amount mismatch".into()));
             }
@@ -160,13 +161,7 @@ pub async fn payment_webhook(
 
             (OrderStatus::Paid, false, keys)
         }
-        event @ (PaymentWebhookEvent::Failed | PaymentWebhookEvent::Expired) => {
-            let status_enum = if event == PaymentWebhookEvent::Failed {
-                OrderStatus::Failed
-            } else {
-                OrderStatus::Expired
-            };
-
+        status_enum => {
             sqlx::query(
                 r#"
                     UPDATE orders
