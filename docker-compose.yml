@@ -34,6 +34,55 @@ services:
       timeout: 3s
       retries: 5
 
+  api:
+    build: .
+    container_name: payvault-api
+    restart: unless-stopped
+    command: ["api"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      APP_HOST: 0.0.0.0
+      APP_PORT: "8080"
+      RUN_MIGRATIONS: "true"
+      DATABASE_URL: postgres://payvault:payvault_dev_password@postgres:5432/payvault
+      REDIS_URL: redis://redis:6379/0
+      DB_MAX_CONNECTIONS: "20"
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:-dev-access-secret-change-me-min-32-chars}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:-dev-refresh-secret-change-me-min-32-chars}
+      WEBHOOK_HMAC_SECRET: ${WEBHOOK_HMAC_SECRET:-dev-webhook-hmac-secret-change-me}
+      ALLOWED_ORIGIN: ${ALLOWED_ORIGIN:-http://localhost:3000}
+      ENABLE_MOCK_GATEWAY: ${ENABLE_MOCK_GATEWAY:-true}
+      PAYMENT_GATEWAY_URL: ${PAYMENT_GATEWAY_URL:-http://api:8080/mock/gateway/charge}
+      PAYMENT_GATEWAY_STATUS_URL: ${PAYMENT_GATEWAY_STATUS_URL:-http://api:8080/mock/gateway/status}
+    ports:
+      - "8080:8080"
+
+  worker:
+    build: .
+    container_name: payvault-worker
+    restart: unless-stopped
+    command: ["worker"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      api:
+        condition: service_started
+    environment:
+      DATABASE_URL: postgres://payvault:payvault_dev_password@postgres:5432/payvault
+      REDIS_URL: redis://redis:6379/0
+      DB_MAX_CONNECTIONS: "10"
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:-dev-access-secret-change-me-min-32-chars}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:-dev-refresh-secret-change-me-min-32-chars}
+      WEBHOOK_HMAC_SECRET: ${WEBHOOK_HMAC_SECRET:-dev-webhook-hmac-secret-change-me}
+      PAYMENT_GATEWAY_URL: ${PAYMENT_GATEWAY_URL:-http://api:8080/mock/gateway/charge}
+      PAYMENT_GATEWAY_STATUS_URL: ${PAYMENT_GATEWAY_STATUS_URL:-http://api:8080/mock/gateway/status}
+
 volumes:
   postgres_data:
   redis_data:

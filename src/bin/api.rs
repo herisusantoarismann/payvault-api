@@ -28,6 +28,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let port = std::env::var("APP_PORT").unwrap_or_else(|_| "8080".to_string());
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
     let state = AppState::from_env().await?;
+    let run_migrations = std::env::var("RUN_MIGRATIONS")
+        .ok()
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no"))
+        .unwrap_or(true);
+    if run_migrations {
+        sqlx::migrate!("./migrations").run(&state.db).await?;
+        tracing::info!("Database migrations applied");
+    }
     let shutdown_flag = state.is_shutting_down.clone();
 
     spawn_l1_invalidation_listener(state.redis_url.clone(), shutdown_flag.clone());
