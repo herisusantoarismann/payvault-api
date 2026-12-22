@@ -13,11 +13,12 @@ use uuid::Uuid;
 use crate::{
     config::AppState,
     error::AppResult,
+    infra::cursor::{decode_cursor, encode_cursor},
     middleware::auth::AuthUser,
     response::{ApiResponse, ErrorResponse},
 };
 
-use super::{decode_cursor, encode_cursor, OrderStatus};
+use super::OrderStatus;
 
 #[derive(FromRow)]
 struct OrderRow {
@@ -130,7 +131,7 @@ pub async fn list_orders(
         .filter(|s| !s.is_empty())
     {
         Some(raw) => {
-            let (ts, id) = decode_cursor(raw)?;
+            let (ts, id) = decode_cursor::<Uuid>(raw)?;
             (Some(ts), Some(id))
         }
         None => (None, None),

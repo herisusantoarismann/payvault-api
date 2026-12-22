@@ -5,7 +5,11 @@ use std::sync::{
 };
 
 use payvault_api::{
-    build_app, config::AppState, infra::cache::spawn_l1_invalidation_listener,
+    build_app,
+    config::AppState,
+    infra::{
+        cache::spawn_l1_invalidation_listener, order_events::spawn_order_event_listener,
+    },
 };
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
@@ -29,6 +33,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let shutdown_flag = state.is_shutting_down.clone();
 
     spawn_l1_invalidation_listener(state.redis_url.clone(), shutdown_flag.clone());
+    spawn_order_event_listener(
+        state.redis_url.clone(),
+        state.order_events.clone(),
+        shutdown_flag.clone(),
+    );
 
     let listener = TcpListener::bind(addr).await?;
     tracing::info!("API server listening on http://{addr}");

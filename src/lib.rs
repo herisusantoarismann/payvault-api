@@ -74,8 +74,10 @@ pub fn build_app(state: AppState) -> Router {
         ])
         .expose_headers([header::ETAG, HeaderName::from_static("x-request-id")]);
 
+    let enable_mock_gateway = state.enable_mock_gateway;
+
     // Standard HTTP routes get a 15-second request timeout.
-    let api_routes = Router::new()
+    let mut api_routes = Router::new()
         .route("/healthz", get(routes::health::healthz))
         .route("/readyz", get(routes::health::readyz))
         // auth
@@ -104,20 +106,24 @@ pub fn build_app(state: AppState) -> Router {
         .route(
             "/api/webhooks/payment",
             post(routes::webhooks::payment_webhook),
-        )
-        // mock external gateway
-        .route(
-            "/mock/gateway/charge",
-            post(routes::mock_gateway::mock_charge),
-        )
-        .route(
-            "/mock/gateway/status/{order_id}",
-            get(routes::mock_gateway::mock_status),
-        )
-        .layer(TimeoutLayer::with_status_code(
-            StatusCode::REQUEST_TIMEOUT,
-            Duration::from_secs(15),
-        ));
+        );
+
+    if enable_mock_gateway {
+        api_routes = api_routes
+            .route(
+                "/mock/gateway/charge",
+                post(routes::mock_gateway::mock_charge),
+            )
+            .route(
+                "/mock/gateway/status/{order_id}",
+                get(routes::mock_gateway::mock_status),
+            );
+    }
+
+    let api_routes = api_routes.layer(TimeoutLayer::with_status_code(
+        StatusCode::REQUEST_TIMEOUT,
+        Duration::from_secs(15),
+    ));
 
     // SSE stream stays outside the 15s timeout so long-lived updates are not cut off.
     let sse_routes = Router::new().route(

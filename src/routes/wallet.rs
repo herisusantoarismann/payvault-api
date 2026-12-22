@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use axum::{
     extract::{Query, State},
     http::StatusCode,
@@ -8,7 +6,6 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use sqlx::{FromRow, PgPool};
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
@@ -16,12 +13,15 @@ use uuid::Uuid;
 use crate::{
     config::AppState,
     error::{AppError, AppResult},
+    infra::{
+        cursor::{decode_cursor, encode_cursor},
+        idempotency::{
+            claim_idempotency_key, clear_redis_idempotency_lock, complete_idempotency_key,
+            compute_payload_hash, mark_idempotency_failed, IdempotencyClaim, IdempotencyKey,
+        },
+    },
     middleware::auth::AuthUser,
     response::{ApiResponse, ErrorResponse},
-    routes::orders::checkout::{
-        compute_payload_hash, mark_idempotency_failed, IdempotencyKey, IdempotencyRow,
-        IdempotencyStatus,
-    },
 };
 
 #[derive(Deserialize, IntoParams)]
@@ -62,22 +62,6 @@ pub struct WalletResponse {
     next_cursor: Option<String>,
 }
 
-fn encode_cursor(created_at: DateTime<Utc>, id: i64) -> String {
-    hex::encode(format!("{}|{}", created_at.to_rfc3339(), id))
-}
-
-fn decode_cursor(raw: &str) -> AppResult<(DateTime<Utc>, i64)> {
-    let invalid = || AppError::BadRequest("Invalid cursor format".into());
-    let bytes = hex::decode(raw).map_err(|_| invalid())?;
-    let text = String::from_utf8(bytes).map_err(|_| invalid())?;
-    let (ts_str, id_str) = text.split_once('|').ok_or_else(invalid)?;
-    let ts = DateTime::parse_from_rfc3339(ts_str)
-        .map_err(|_| invalid())?
-        .with_timezone(&Utc);
-    let id = id_str.parse::<i64>().map_err(|_| invalid())?;
-    Ok((ts, id))
-}
-
 /// Returns the authenticated user's wallet balance and cursor-paginated ledger entries.
 #[utoipa::path(
     get,
@@ -92,19 +76,19 @@ fn decode_cursor(raw: &str) -> AppResult<(DateTime<Utc>, i64)> {
     )
 )]
 pub async fn wallet(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     Query(params): Query<WalletQuery>,
-    _auth: AuthUser,
+    auth: AuthUser,
 ) -> AppResult<Json<ApiResponse<WalletResponse>>> {
-    let _limit = params.limit.unwrap_or(20).clamp(1, 100);
-    let (_cursor_ts, _cursor_id) = match params
+    let limit = params.limit.unwrap_or(20).clamp(1, 100);
+    let (cursor_ts, cursor_id) = match params
         .cursor
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
         Some(raw) => {
-            let (ts, id) = decode_cursor(raw)?;
+            let (ts, id) = decode_cursor::<i64>(raw)?;
             (Some(ts), Some(id))
         }
         None => (None, None),
@@ -117,8 +101,8 @@ pub async fn wallet(
             WHERE user_id = $1 AND account_type = 'USER_WALLET'
         "#,
     )
-    .bind(_auth.user_id)
-    .fetch_optional(&_state.db)
+    .bind(auth.user_id)
+    .fetch_optional(&state.db)
     .await?
     .ok_or_else(|| AppError::NotFound("Wallet not found".into()))?;
 
@@ -127,21 +111,21 @@ pub async fn wallet(
             SELECT id, transaction_id, amount, entry_type, reference_id, created_at
             FROM ledger_entries
             WHERE account_id = $1
-            AND ($2::timestamptz IS NULL OR (created_at, id) < ($2, $3))
+              AND ($2::timestamptz IS NULL OR (created_at, id) < ($2, $3))
             ORDER BY created_at DESC, id DESC
             LIMIT $4
         "#,
     )
     .bind(account.id)
-    .bind(_cursor_ts)
-    .bind(_cursor_id)
-    .bind(_limit + 1)
-    .fetch_all(&_state.db)
+    .bind(cursor_ts)
+    .bind(cursor_id)
+    .bind(limit + 1)
+    .fetch_all(&state.db)
     .await?;
 
-    let has_more = entries.len() > _limit as usize;
+    let has_more = entries.len() > limit as usize;
     if has_more {
-        entries.truncate(_limit as usize);
+        entries.truncate(limit as usize);
     }
     let next_cursor = if has_more {
         entries.last().map(|e| encode_cursor(e.created_at, e.id))
@@ -275,19 +259,7 @@ async fn execute_transfer_tx(
     let response_json = serde_json::to_value(&envelope)
         .map_err(|e| AppError::Internal(format!("Failed to serialize transfer response: {e}")))?;
 
-    sqlx::query(
-        r#"
-            UPDATE idempotency_keys
-            SET status = 'COMPLETED', response_code = $1, response_body = $2
-            WHERE key = $3
-        "#,
-    )
-    .bind(status_code.as_u16() as i32)
-    .bind(&response_json)
-    .bind(scoped_idem_key)
-    .execute(&mut *tx)
-    .await?;
-
+    complete_idempotency_key(&mut tx, scoped_idem_key, status_code, &response_json).await?;
     tx.commit().await?;
 
     Ok((status_code, Json(envelope)))
@@ -331,90 +303,17 @@ pub async fn transfer(
     let payload_hash = compute_payload_hash(&payload)?;
     let scoped_idem_key = format!("transfer:{}:{}", auth.user_id, idem_key);
 
-    let mut redis_conn = state.redis.clone();
-    let lock_result = tokio::time::timeout(
-        Duration::from_millis(250),
-        redis::cmd("SET")
-            .arg(format!("idem:{scoped_idem_key}"))
-            .arg("PROCESSING")
-            .arg("NX")
-            .arg("EX")
-            .arg(30)
-            .query_async::<Option<String>>(&mut redis_conn),
+    if let IdempotencyClaim::Replay(resp) = claim_idempotency_key(
+        &state,
+        &scoped_idem_key,
+        auth.user_id,
+        &payload_hash,
+        "transfer",
+        StatusCode::OK,
     )
-    .await;
-
-    match lock_result {
-        Ok(Ok(_)) => {}
-        Ok(Err(err)) => {
-            tracing::warn!(
-                error = %err,
-                key = %scoped_idem_key,
-                "Redis unavailable during SET idempotency lock, continuing with Postgres"
-            );
-        }
-        Err(_) => {
-            tracing::warn!(
-                key = %scoped_idem_key,
-                "Redis timed out during SET idempotency lock, continuing with Postgres"
-            );
-        }
-    }
-
-    let inserted: Option<String> = sqlx::query_scalar(
-        r#"
-            INSERT INTO idempotency_keys (key, user_id, payload_hash, status)
-            VALUES ($1, $2, $3, 'PROCESSING')
-            ON CONFLICT (key) DO NOTHING
-            RETURNING key
-        "#,
-    )
-    .bind(&scoped_idem_key)
-    .bind(auth.user_id)
-    .bind(&payload_hash)
-    .fetch_optional(&state.db)
-    .await?;
-
-    if inserted.is_none() {
-        let existing = sqlx::query_as::<_, IdempotencyRow>(
-            r#"
-                SELECT payload_hash, status, response_code, response_body
-                FROM idempotency_keys
-                WHERE key = $1
-            "#,
-        )
-        .bind(&scoped_idem_key)
-        .fetch_optional(&state.db)
-        .await?
-        .ok_or_else(|| AppError::Conflict("Please retry your transfer request".into()))?;
-
-        if existing.payload_hash != payload_hash {
-            return Err(AppError::UnprocessableEntity(
-                "Idempotency-Key was already used with a different request payload".into(),
-            ));
-        }
-
-        match existing.status {
-            IdempotencyStatus::Processing => {
-                return Err(AppError::Conflict(
-                    "This transfer is still being processed, please wait".into(),
-                ));
-            }
-            IdempotencyStatus::Completed => {
-                let code = existing
-                    .response_code
-                    .and_then(|c| StatusCode::from_u16(c as u16).ok())
-                    .unwrap_or(StatusCode::OK);
-                let body = existing.response_body.unwrap_or(Value::Null);
-                return Ok((code, Json(body)).into_response());
-            }
-            IdempotencyStatus::Failed => {
-                return Err(AppError::Conflict(
-                    "The previous transfer attempt failed, please retry with a new Idempotency-Key"
-                        .into(),
-                ));
-            }
-        }
+    .await?
+    {
+        return Ok(resp);
     }
 
     let (status_code, json_body) = match execute_transfer_tx(
@@ -434,5 +333,6 @@ pub async fn transfer(
         }
     };
 
+    clear_redis_idempotency_lock(&state.redis, &scoped_idem_key).await;
     Ok((status_code, json_body).into_response())
 }

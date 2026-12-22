@@ -1,13 +1,13 @@
-use std::{convert::Infallible, time::Duration};
+use std::convert::Infallible;
 
 use axum::{
     extract::{Path, State},
     response::sse::{Event, KeepAlive, Sse},
 };
-use futures_util::{stream, Stream, StreamExt};
-use serde::Serialize;
+use futures_util::{stream, Stream};
+use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast::error::RecvError, mpsc};
 use uuid::Uuid;
 
 use crate::{
@@ -15,10 +15,9 @@ use crate::{
     error::{AppError, AppResult},
     middleware::auth::AuthUser,
     response::ErrorResponse,
-    routes::webhooks::order_event_channel,
 };
 
-use super::OrderStatus;
+use super::{is_terminal_order_status, OrderStatus};
 
 #[derive(FromRow)]
 struct OrderStreamRow {
@@ -26,21 +25,20 @@ struct OrderStreamRow {
     status: OrderStatus,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct OrderStatusPayload {
     order_id: Uuid,
     status: OrderStatus,
 }
 
-fn is_terminal_status(status: OrderStatus) -> bool {
-    matches!(
-        status,
-        OrderStatus::Paid | OrderStatus::Failed | OrderStatus::Cancelled | OrderStatus::Expired
-    )
-}
-
 fn serialize_event(order_id: Uuid, status: OrderStatus) -> Option<String> {
     serde_json::to_string(&OrderStatusPayload { order_id, status }).ok()
+}
+
+fn is_terminal_payload(payload: &str) -> bool {
+    serde_json::from_str::<OrderStatusPayload>(payload)
+        .map(|p| is_terminal_order_status(p.status))
+        .unwrap_or(false)
 }
 
 #[utoipa::path(
@@ -74,6 +72,7 @@ pub async fn stream_order_status(
     .await?
     .ok_or_else(|| AppError::NotFound("Order not found".into()))?;
 
+    let mut broadcast_rx = state.order_events.subscribe();
     let (tx, rx) = mpsc::channel::<String>(16);
 
     tokio::spawn(async move {
@@ -83,38 +82,7 @@ pub async fn stream_order_status(
             }
         }
 
-        if is_terminal_status(order.status) {
-            return;
-        }
-
-        let client = match redis::Client::open(state.redis_url.as_str()) {
-            Ok(c) => c,
-            Err(err) => {
-                tracing::warn!(error = %err, order_id = %order.id, "Failed to open Redis client for SSE");
-                return;
-            }
-        };
-
-        let mut pubsub = match tokio::time::timeout(
-            Duration::from_secs(2),
-            client.get_async_pubsub(),
-        )
-        .await
-        {
-            Ok(Ok(ps)) => ps,
-            Ok(Err(err)) => {
-                tracing::warn!(error = %err, order_id = %order.id, "Failed to open Redis Pub/Sub for SSE");
-                return;
-            }
-            Err(_) => {
-                tracing::warn!(order_id = %order.id, "Timed out opening Redis Pub/Sub for SSE");
-                return;
-            }
-        };
-
-        let channel = order_event_channel(order.id);
-        if let Err(err) = pubsub.subscribe(&channel).await {
-            tracing::warn!(error = %err, channel = %channel, "Failed to subscribe to Redis channel for SSE");
+        if is_terminal_order_status(order.status) {
             return;
         }
 
@@ -136,29 +104,25 @@ pub async fn stream_order_status(
                         return;
                     }
                 }
-                if is_terminal_status(latest.status) {
+                if is_terminal_order_status(latest.status) {
                     return;
                 }
             }
         }
 
-        let mut msg_stream = pubsub.on_message();
         loop {
             tokio::select! {
                 _ = tx.closed() => break,
-                maybe_msg = msg_stream.next() => {
-                    let Some(msg) = maybe_msg else {
-                        break;
-                    };
-                    let Ok(payload) = msg.get_payload::<String>() else {
-                        continue;
-                    };
-                    let should_close = serde_json::from_str::<serde_json::Value>(&payload)
-                        .ok()
-                        .and_then(|v| v.get("status").and_then(|s| s.as_str()).map(str::to_string))
-                        .is_some_and(|s| matches!(s.as_str(), "PAID" | "FAILED" | "CANCELLED" | "EXPIRED"));
-                    if tx.send(payload).await.is_err() || should_close {
-                        break;
+                msg = broadcast_rx.recv() => {
+                    match msg {
+                        Ok(event) if event.order_id == order.id => {
+                            let should_close = is_terminal_payload(&event.payload);
+                            if tx.send(event.payload).await.is_err() || should_close {
+                                break;
+                            }
+                        }
+                        Ok(_) | Err(RecvError::Lagged(_)) => continue,
+                        Err(RecvError::Closed) => break,
                     }
                 }
             }

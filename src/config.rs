@@ -4,7 +4,7 @@ use sqlx::PgPool;
 use std::sync::{atomic::AtomicBool, Arc};
 use std::time::Duration;
 
-use crate::infra::circuit_breaker::CircuitBreaker;
+use crate::infra::{circuit_breaker::CircuitBreaker, order_events::OrderEventHub};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -19,7 +19,9 @@ pub struct AppState {
     pub payment_gateway_url: String,
     pub payment_gateway_status_url: String,
     pub allowed_origin: String,
+    pub enable_mock_gateway: bool,
     pub gateway_cb: CircuitBreaker,
+    pub order_events: OrderEventHub,
 }
 
 impl AppState {
@@ -40,6 +42,14 @@ impl AppState {
             .unwrap_or_else(|_| format!("http://{app_host}:{app_port}/mock/gateway/status"));
         let allowed_origin = std::env::var("ALLOWED_ORIGIN")
             .unwrap_or_else(|_| "http://localhost:3000".to_string());
+        let enable_mock_gateway = std::env::var("ENABLE_MOCK_GATEWAY")
+            .ok()
+            .and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" => Some(true),
+                "false" | "0" | "no" => Some(false),
+                _ => None,
+            })
+            .unwrap_or(cfg!(debug_assertions));
 
         let db = PgPoolOptions::new()
             .max_connections(db_max_connections)
@@ -54,6 +64,7 @@ impl AppState {
             .build()?;
 
         let gateway_cb = CircuitBreaker::new("payment_gateway", 5, Duration::from_secs(30));
+        let order_events = OrderEventHub::default();
 
         Ok(Self {
             db,
@@ -67,7 +78,9 @@ impl AppState {
             payment_gateway_url,
             payment_gateway_status_url,
             allowed_origin,
+            enable_mock_gateway,
             gateway_cb,
+            order_events,
         })
     }
 }

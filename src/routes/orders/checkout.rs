@@ -1,42 +1,41 @@
+use std::{
+    collections::HashSet,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
+
+use axum::{
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    extract::State,
+    Json,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sqlx::{FromRow, PgPool};
+use utoipa::ToSchema;
+use uuid::Uuid;
+use validator::Validate;
+
 use crate::{
     config::AppState,
     error::{AppError, AppResult},
-    infra::cache::invalidate_products,
+    infra::{
+        cache::invalidate_products,
+        idempotency::{
+            attach_order_id, claim_idempotency_key, clear_redis_idempotency_lock,
+            complete_idempotency_key, compute_payload_hash, mark_idempotency_failed,
+            IdempotencyClaim, IdempotencyKey,
+        },
+    },
     middleware::auth::AuthUser,
     response::{ApiResponse, ErrorResponse},
     routes::mock_gateway::MockChargeResponse,
 };
 
-use super::OrderStatus;
-
-use axum::{
-    extract::{FromRequestParts, State},
-    http::{request::Parts, HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
-    Json,
-};
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use sha2::{Digest, Sha256};
-use sqlx::{FromRow, PgPool};
-use std::collections::HashSet;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
-use std::time::Duration;
-use utoipa::ToSchema;
-use uuid::Uuid;
-use validator::Validate;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema, sqlx::Type)]
-#[sqlx(type_name = "text", rename_all = "SCREAMING_SNAKE_CASE")]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum IdempotencyStatus {
-    Processing,
-    Completed,
-    Failed,
-}
+use super::{restore_order_stock, OrderStatus};
 
 #[derive(Deserialize, Serialize, ToSchema, Validate)]
 #[serde(rename_all = "camelCase")]
@@ -48,8 +47,6 @@ pub struct ProductCheckoutItem {
     #[schema(example = 2)]
     pub qty: i32,
 }
-
-pub struct IdempotencyKey(pub Uuid);
 
 #[derive(Deserialize, Serialize, ToSchema, Validate)]
 #[serde(rename_all = "camelCase")]
@@ -97,32 +94,10 @@ pub struct ProductCheckoutResponse {
 }
 
 #[derive(FromRow)]
-pub(crate) struct IdempotencyRow {
-    pub(crate) payload_hash: String,
-    pub(crate) status: IdempotencyStatus,
-    pub(crate) response_code: Option<i32>,
-    pub(crate) response_body: Option<Value>,
-}
-
-#[derive(FromRow)]
 struct ProductLockedRow {
     id: i32,
     name: String,
     price_idr: i64,
-}
-
-pub fn extract_idempotency_key(headers: &HeaderMap) -> AppResult<Uuid> {
-    let raw = headers
-        .get("idempotency-key")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            AppError::BadRequest("Missing required Idempotency-Key header".into())
-        })?;
-
-    Uuid::parse_str(raw)
-        .map_err(|_| AppError::BadRequest("Idempotency-Key must be a valid UUID".into()))
 }
 
 pub fn check_no_duplicates(items: &[ProductCheckoutItem]) -> AppResult<()> {
@@ -140,70 +115,10 @@ pub fn check_no_duplicates(items: &[ProductCheckoutItem]) -> AppResult<()> {
     Ok(())
 }
 
-pub fn compute_payload_hash<T: Serialize>(data: &T) -> AppResult<String> {
-    let json_bytes = serde_json::to_vec(data)
-        .map_err(|e| AppError::Internal(format!("Failed to serialize payload: {e}")))?;
-    let hash_bytes = Sha256::digest(&json_bytes);
-    Ok(hex::encode(hash_bytes))
-}
-
-impl<S: Send + Sync> FromRequestParts<S> for IdempotencyKey {
-    type Rejection = AppError;
-
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        let key = extract_idempotency_key(&parts.headers)?;
-        Ok(Self(key))
-    }
-}
-
-pub(crate) async fn mark_idempotency_failed(state: &AppState, scoped_idem_key: &str) {
-    if let Err(err) = sqlx::query(
-        r#"
-            UPDATE idempotency_keys
-            SET status = 'FAILED'
-            WHERE key = $1
-        "#,
-    )
-    .bind(scoped_idem_key)
-    .execute(&state.db)
-    .await
-    {
-        tracing::warn!(
-            error = %err,
-            key = %scoped_idem_key,
-            "Gagal mengupdate idempotency_keys menjadi FAILED"
-        );
-    }
-
-    let mut redis_conn = state.redis.clone();
-    let del_res = tokio::time::timeout(
-        Duration::from_millis(250),
-        redis::cmd("DEL")
-            .arg(format!("idem:{scoped_idem_key}"))
-            .query_async::<()>(&mut redis_conn),
-    )
-    .await;
-    match del_res {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => {
-            tracing::warn!(
-                error = %err,
-                key = %scoped_idem_key,
-                "Failed to delete idempotency lock from Redis"
-            );
-        }
-        Err(_) => {
-            tracing::warn!(
-                key = %scoped_idem_key,
-                "Timed out deleting idempotency lock from Redis"
-            );
-        }
-    }
-}
-
 async fn create_order_tx1(
     db: &PgPool,
     user_id: Uuid,
+    scoped_idem_key: &str,
     payload: &ProductCheckoutRequest,
 ) -> AppResult<(Uuid, i64, Vec<ProductCheckoutItemResponse>)> {
     let mut tx = db.begin().await?;
@@ -233,10 +148,10 @@ async fn create_order_tx1(
         let subtotal = product
             .price_idr
             .checked_mul(item.qty as i64)
-            .ok_or_else(|| AppError::BadRequest("Order subtotal overflow".into()))?;
+            .ok_or_else(|| AppError::BadRequest("Order subtotal exceeds supported range".into()))?;
         total_amount = total_amount
             .checked_add(subtotal)
-            .ok_or_else(|| AppError::BadRequest("Order total overflow".into()))?;
+            .ok_or_else(|| AppError::BadRequest("Order total exceeds supported range".into()))?;
         checkout_items.push(ProductCheckoutItemResponse {
             id: product.id,
             name: product.name,
@@ -256,12 +171,13 @@ async fn create_order_tx1(
     sqlx::query(
         r#"
             INSERT INTO orders (id, user_id, total_amount, status)
-            VALUES ($1, $2, $3, 'CREATING_PAYMENT')
+            VALUES ($1, $2, $3, $4)
         "#,
     )
     .bind(order_id)
     .bind(user_id)
     .bind(total_amount)
+    .bind(OrderStatus::CreatingPayment)
     .execute(&mut *tx)
     .await?;
 
@@ -279,6 +195,8 @@ async fn create_order_tx1(
         .execute(&mut *tx)
         .await?;
     }
+
+    attach_order_id(&mut tx, scoped_idem_key, order_id).await?;
 
     tx.commit().await?;
     Ok((order_id, total_amount, checkout_items))
@@ -312,100 +230,27 @@ pub async fn checkout_products(
 
     check_no_duplicates(&payload.items)?;
 
-    // Consistent Lock Ordering: selalu urutkan product_id ASC sebelum lock/insert DB
+    // Consistent lock ordering: sort product_id ASC before locking/updating DB rows.
     payload.items.sort_by_key(|i| i.product_id);
 
     let payload_hash = compute_payload_hash(&payload)?;
     let scoped_idem_key = format!("checkout:{}:{}", auth.user_id, idem_key);
 
-    let mut redis_conn = state.redis.clone();
-    let lock_result = tokio::time::timeout(
-        Duration::from_millis(250),
-        redis::cmd("SET")
-            .arg(format!("idem:{scoped_idem_key}"))
-            .arg("PROCESSING")
-            .arg("NX")
-            .arg("EX")
-            .arg(30)
-            .query_async::<Option<String>>(&mut redis_conn),
+    if let IdempotencyClaim::Replay(resp) = claim_idempotency_key(
+        &state,
+        &scoped_idem_key,
+        auth.user_id,
+        &payload_hash,
+        "checkout",
+        StatusCode::CREATED,
     )
-    .await;
-
-    match lock_result {
-        Ok(Ok(_)) => {}
-        Ok(Err(err)) => {
-            tracing::warn!(
-                error = %err,
-                key = %scoped_idem_key,
-                "Redis unavailable during SET idempotency lock, continuing with Postgres"
-            );
-        }
-        Err(_) => {
-            tracing::warn!(
-                key = %scoped_idem_key,
-                "Redis timed out during SET idempotency lock, continuing with Postgres"
-            );
-        }
-    }
-
-    let inserted: Option<String> = sqlx::query_scalar(
-        r#"
-            INSERT INTO idempotency_keys (key, user_id, payload_hash, status)
-            VALUES ($1, $2, $3, 'PROCESSING')
-            ON CONFLICT (key) DO NOTHING
-            RETURNING key
-        "#,
-    )
-    .bind(&scoped_idem_key)
-    .bind(auth.user_id)
-    .bind(&payload_hash)
-    .fetch_optional(&state.db)
-    .await?;
-
-    if inserted.is_none() {
-        let existing = sqlx::query_as::<_, IdempotencyRow>(
-            r#"
-                SELECT payload_hash, status, response_code, response_body
-                FROM idempotency_keys
-                WHERE key = $1
-            "#,
-        )
-        .bind(&scoped_idem_key)
-        .fetch_optional(&state.db)
-        .await?
-        .ok_or_else(|| AppError::Conflict("Please retry your checkout request".into()))?;
-
-        if existing.payload_hash != payload_hash {
-            return Err(AppError::UnprocessableEntity(
-                "Idempotency-Key was already used with a different request payload".into(),
-            ));
-        }
-
-        match existing.status {
-            IdempotencyStatus::Processing => {
-                return Err(AppError::Conflict(
-                    "This checkout is still being processed, please wait".into(),
-                ));
-            }
-            IdempotencyStatus::Completed => {
-                let code = existing
-                    .response_code
-                    .and_then(|c| StatusCode::from_u16(c as u16).ok())
-                    .unwrap_or(StatusCode::CREATED);
-                let body = existing.response_body.unwrap_or(Value::Null);
-                return Ok((code, Json(body)).into_response());
-            }
-            IdempotencyStatus::Failed => {
-                return Err(AppError::Conflict(
-                    "The previous checkout attempt failed, please retry with a new Idempotency-Key"
-                        .into(),
-                ));
-            }
-        }
+    .await?
+    {
+        return Ok(resp);
     }
 
     let (order_id, total_amount, checkout_items) =
-        match create_order_tx1(&state.db, auth.user_id, &payload).await {
+        match create_order_tx1(&state.db, auth.user_id, &scoped_idem_key, &payload).await {
             Ok(res) => res,
             Err(err) => {
                 mark_idempotency_failed(&state, &scoped_idem_key).await;
@@ -434,7 +279,6 @@ pub async fn checkout_products(
                 .send()
                 .await
                 .map_err(|e| {
-                    // Connection refused means nothing reached the gateway; timeout/reset is ambiguous.
                     if e.is_connect() {
                         reject_ref.store(true, Ordering::SeqCst);
                     }
@@ -464,50 +308,52 @@ pub async fn checkout_products(
                 .map_err(|e| AppError::Internal(format!("Invalid gateway response: {e}")))
         })
         .await;
+
     match gateway_res {
         Ok(gw) => {
+            let mut tx = state.db.begin().await?;
+
+            // Keep PAID if a fast webhook already finalized the order before Tx #2 ran.
+            let updated_status: Option<OrderStatus> = sqlx::query_scalar(
+                r#"
+                    UPDATE orders
+                    SET status = $1, payment_url = $2, version = version + 1, updated_at = NOW()
+                    WHERE id = $3 AND status = $4
+                    RETURNING status
+                "#,
+            )
+            .bind(OrderStatus::WaitingPayment)
+            .bind(&gw.payment_url)
+            .bind(order_id)
+            .bind(OrderStatus::CreatingPayment)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+            let final_status = match updated_status {
+                Some(status) => status,
+                None => sqlx::query_scalar("SELECT status FROM orders WHERE id = $1")
+                    .bind(order_id)
+                    .fetch_one(&mut *tx)
+                    .await?,
+            };
+
             let checkout_response = ProductCheckoutResponse {
                 id: order_id,
                 products: checkout_items,
-                status: OrderStatus::WaitingPayment,
-                payment_url: gw.payment_url.clone(),
-                total_amount: total_amount,
+                status: final_status,
+                payment_url: gw.payment_url,
+                total_amount,
             };
             let (status_code, Json(envelope)) = ApiResponse::created(checkout_response);
             let response_json: Value = serde_json::to_value(&envelope).map_err(|e| {
                 AppError::Internal(format!("Failed to serialize checkout response: {e}"))
             })?;
 
-            let mut tx = state.db.begin().await?;
-
-            sqlx::query(
-                r#"
-                    UPDATE orders
-                    SET status = 'WAITING_PAYMENT', payment_url = $1, version = version + 1, updated_at = NOW()
-                    WHERE id = $2 AND status = 'CREATING_PAYMENT'
-                "#,
-            )
-            .bind(&gw.payment_url)
-            .bind(order_id)
-            .execute(&mut *tx)
-            .await?;
-
-            sqlx::query(
-                r#"
-                    UPDATE idempotency_keys
-                    SET status = 'COMPLETED', response_code = $1, response_body = $2
-                    WHERE key = $3
-                "#,
-            )
-            .bind(status_code.as_u16() as i32)
-            .bind(&response_json)
-            .bind(&scoped_idem_key)
-            .execute(&mut *tx)
-            .await?;
-
+            complete_idempotency_key(&mut tx, &scoped_idem_key, status_code, &response_json).await?;
             tx.commit().await?;
+            clear_redis_idempotency_lock(&state.redis, &scoped_idem_key).await;
 
-            return Ok((status_code, Json(envelope)).into_response());
+            Ok((status_code, Json(envelope)).into_response())
         }
         Err(err) => {
             let can_compensate =
@@ -519,36 +365,22 @@ pub async fn checkout_products(
                 sqlx::query(
                     r#"
                         UPDATE orders
-                        SET status = 'FAILED', version = version + 1, updated_at = NOW()
-                        WHERE id = $1 AND status = 'CREATING_PAYMENT'
+                        SET status = $1, version = version + 1, updated_at = NOW()
+                        WHERE id = $2 AND status = $3
                     "#,
                 )
-                .bind(&order_id)
+                .bind(OrderStatus::Failed)
+                .bind(order_id)
+                .bind(OrderStatus::CreatingPayment)
                 .execute(&mut *tx)
                 .await?;
 
-                for item in checkout_items {
-                    sqlx::query(
-                        r#"
-                            UPDATE products
-                            SET stock = stock + $1, version = version + 1, updated_at = NOW()
-                            WHERE id = $2
-                        "#,
-                    )
-                    .bind(&item.qty)
-                    .bind(&item.id)
-                    .execute(&mut *tx)
-                    .await?;
-                }
-
+                restore_order_stock(&mut tx, order_id).await?;
                 tx.commit().await?;
 
                 invalidate_products(&state.redis).await;
                 mark_idempotency_failed(&state, &scoped_idem_key).await;
             } else {
-                // Ambiguous outcome (timeout / 5xx / malformed response after 200):
-                // Keep order in CREATING_PAYMENT and idempotency lock active so reconciliation
-                // checks the payment gateway before releasing stock.
                 tracing::warn!(
                     order_id = %order_id,
                     key = %scoped_idem_key,
@@ -556,7 +388,7 @@ pub async fn checkout_products(
                 );
             }
 
-            return Err(err);
+            Err(err)
         }
     }
 }

@@ -4,7 +4,10 @@ use std::time::Duration;
 use payvault_api::{
     build_app,
     config::AppState,
-    infra::{cache::clear_l1_cache, circuit_breaker::CircuitBreaker, hmac::sign_hmac_sha256},
+    infra::{
+        cache::clear_l1_cache, circuit_breaker::CircuitBreaker, hmac::sign_hmac_sha256,
+        order_events::OrderEventHub,
+    },
 };
 use reqwest::{header, Client};
 use serde_json::{json, Value};
@@ -82,7 +85,9 @@ async fn setup() -> TestEnv {
         payment_gateway_url: format!("{base_url}/mock/gateway/charge"),
         payment_gateway_status_url: format!("{base_url}/mock/gateway/status"),
         allowed_origin: "http://localhost:3000".to_string(),
+        enable_mock_gateway: true,
         gateway_cb: CircuitBreaker::new("payment_gateway", 5, Duration::from_secs(30)),
+        order_events: OrderEventHub::default(),
     };
 
     let server = tokio::spawn(async move {

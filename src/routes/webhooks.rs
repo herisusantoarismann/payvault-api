@@ -1,7 +1,4 @@
-use std::time::Duration;
-
 use axum::{body::Bytes, extract::State, http::HeaderMap, Json};
-use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 use utoipa::ToSchema;
@@ -10,9 +7,11 @@ use uuid::Uuid;
 use crate::{
     config::AppState,
     error::{AppError, AppResult},
-    infra::{cache::invalidate_products, hmac::verify_hmac_sha256},
+    infra::{
+        cache::invalidate_products, hmac::verify_hmac_sha256, order_events::publish_order_event,
+    },
     response::{ApiResponse, ErrorResponse, MessageResponse},
-    routes::orders::OrderStatus,
+    routes::orders::{restore_order_stock, OrderStatus},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, ToSchema)]
@@ -42,16 +41,6 @@ struct OrderWebhookRow {
     user_id: Uuid,
     status: OrderStatus,
     total_amount: i64,
-}
-
-#[derive(FromRow)]
-struct WebhookOrderItemRow {
-    product_id: i32,
-    qty: i32,
-}
-
-pub fn order_event_channel(order_id: Uuid) -> String {
-    format!("order:events:{order_id}")
 }
 
 #[utoipa::path(
@@ -108,7 +97,10 @@ pub async fn payment_webhook(
         return Ok(ApiResponse::ok_message("Already processed"));
     }
 
-    if order.status != OrderStatus::WaitingPayment {
+    if !matches!(
+        order.status,
+        OrderStatus::WaitingPayment | OrderStatus::CreatingPayment
+    ) {
         return Err(AppError::Conflict(
             "Order cannot transition from its current status".into(),
         ));
@@ -123,10 +115,11 @@ pub async fn payment_webhook(
             sqlx::query(
                 r#"
                     UPDATE orders
-                    SET status = 'PAID', version = version + 1, updated_at = NOW()
-                    WHERE id = $1
+                    SET status = $1, version = version + 1, updated_at = NOW()
+                    WHERE id = $2
                 "#,
             )
+            .bind(OrderStatus::Paid)
             .bind(order.id)
             .execute(&mut *tx)
             .await?;
@@ -148,29 +141,12 @@ pub async fn payment_webhook(
 
             (OrderStatus::Paid, false)
         }
-        PaymentWebhookEvent::Failed | PaymentWebhookEvent::Expired => {
-            let status_str = match payload.event {
-                PaymentWebhookEvent::Failed => "FAILED",
-                PaymentWebhookEvent::Expired => "EXPIRED",
-                PaymentWebhookEvent::Paid => unreachable!(),
+        event @ (PaymentWebhookEvent::Failed | PaymentWebhookEvent::Expired) => {
+            let status_enum = if event == PaymentWebhookEvent::Failed {
+                OrderStatus::Failed
+            } else {
+                OrderStatus::Expired
             };
-            let status_enum = match payload.event {
-                PaymentWebhookEvent::Failed => OrderStatus::Failed,
-                PaymentWebhookEvent::Expired => OrderStatus::Expired,
-                PaymentWebhookEvent::Paid => unreachable!(),
-            };
-
-            let items = sqlx::query_as::<_, WebhookOrderItemRow>(
-                r#"
-                    SELECT product_id, qty
-                    FROM order_items
-                    WHERE order_id = $1
-                    ORDER BY product_id ASC
-                "#,
-            )
-            .bind(order.id)
-            .fetch_all(&mut *tx)
-            .await?;
 
             sqlx::query(
                 r#"
@@ -179,25 +155,12 @@ pub async fn payment_webhook(
                     WHERE id = $2
                 "#,
             )
-            .bind(status_str)
+            .bind(status_enum)
             .bind(order.id)
             .execute(&mut *tx)
             .await?;
 
-            for item in items {
-                sqlx::query(
-                    r#"
-                        UPDATE products
-                        SET stock = stock + $1, version = version + 1, updated_at = NOW()
-                        WHERE id = $2
-                    "#,
-                )
-                .bind(item.qty)
-                .bind(item.product_id)
-                .execute(&mut *tx)
-                .await?;
-            }
-
+            restore_order_stock(&mut tx, order.id).await?;
             (status_enum, true)
         }
     };
@@ -212,22 +175,7 @@ pub async fn payment_webhook(
         order_id: order.id,
         status: next_status,
     }) {
-        let mut redis_conn = state.redis.clone();
-        let channel = order_event_channel(order.id);
-        match tokio::time::timeout(
-            Duration::from_millis(250),
-            redis_conn.publish::<_, _, ()>(&channel, &event_json),
-        )
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => {
-                tracing::warn!(error = %err, order_id = %order.id, "Failed to publish order status event");
-            }
-            Err(_) => {
-                tracing::warn!(order_id = %order.id, "Timed out publishing order status event");
-            }
-        }
+        publish_order_event(&state.redis, &state.order_events, order.id, &event_json).await;
     }
 
     Ok(ApiResponse::ok_message("Webhook processed"))

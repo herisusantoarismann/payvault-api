@@ -17,7 +17,7 @@ use crate::{
     response::{ApiResponse, ErrorResponse},
 };
 
-use super::OrderStatus;
+use super::{restore_order_stock, OrderStatus};
 
 #[derive(Serialize, ToSchema, FromRow)]
 pub struct CancelOrderResponse {
@@ -35,12 +35,6 @@ struct OrderForCancelRow {
     id: Uuid,
     status: OrderStatus,
     version: i32,
-}
-
-#[derive(FromRow)]
-struct CancelOrderItemRow {
-    product_id: i32,
-    qty: i32,
 }
 
 fn extract_if_match_version(headers: &HeaderMap) -> AppResult<i32> {
@@ -118,44 +112,22 @@ pub async fn cancel_order(
         ));
     }
 
-    let items = sqlx::query_as::<_, CancelOrderItemRow>(
-        r#"
-            SELECT product_id, qty
-            FROM order_items
-            WHERE order_id = $1
-            ORDER BY product_id ASC
-        "#,
-    )
-    .bind(order.id)
-    .fetch_all(&mut *tx)
-    .await?;
-
     let cancelled = sqlx::query_as::<_, CancelOrderResponse>(
         r#"
             UPDATE orders
-            SET status = 'CANCELLED', version = version + 1, updated_at = NOW()
-            WHERE id = $1 AND status = 'WAITING_PAYMENT' AND version = $2
+            SET status = $1, version = version + 1, updated_at = NOW()
+            WHERE id = $2 AND status = $3 AND version = $4
             RETURNING id, status, version, updated_at
         "#,
     )
+    .bind(OrderStatus::Cancelled)
     .bind(order.id)
+    .bind(OrderStatus::WaitingPayment)
     .bind(expected_version)
     .fetch_one(&mut *tx)
     .await?;
 
-    for item in items {
-        sqlx::query(
-            r#"
-                UPDATE products
-                SET stock = stock + $1, version = version + 1, updated_at = NOW()
-                WHERE id = $2
-            "#,
-        )
-        .bind(item.qty)
-        .bind(item.product_id)
-        .execute(&mut *tx)
-        .await?;
-    }
+    restore_order_stock(&mut tx, order.id).await?;
 
     tx.commit().await?;
     invalidate_products(&state.redis).await;

@@ -8,10 +8,16 @@ use std::{
 
 use payvault_api::{
     config::AppState,
-    infra::cache::invalidate_products,
-    routes::{mock_gateway::MockStatusResponse, orders::OrderStatus, webhooks::order_event_channel},
+    infra::{
+        cache::invalidate_products,
+        idempotency::{clear_redis_idempotency_lock, IdempotencyStatus},
+        order_events::publish_order_event,
+    },
+    routes::{
+        mock_gateway::MockStatusResponse,
+        orders::{restore_order_stock, OrderStatus},
+    },
 };
-use redis::AsyncCommands;
 use serde_json::Value;
 use sqlx::FromRow;
 use tracing_subscriber::EnvFilter;
@@ -35,12 +41,6 @@ struct StaleOrderRow {
     id: Uuid,
     user_id: Uuid,
     total_amount: i64,
-}
-
-#[derive(FromRow)]
-struct StaleOrderItemRow {
-    product_id: i32,
-    qty: i32,
 }
 
 fn compute_backoff_secs(attempts: i32, jitter_seed: u64) -> f64 {
@@ -160,6 +160,7 @@ async fn reconcile_stale_orders(state: &AppState) -> Result<usize, sqlx::Error> 
     .await?;
 
     let mut updated_events = Vec::new();
+    let mut cleared_idem_keys: Vec<String> = Vec::new();
     let mut restored_any_stock = false;
 
     for order in stale_orders {
@@ -208,10 +209,11 @@ async fn reconcile_stale_orders(state: &AppState) -> Result<usize, sqlx::Error> 
                 sqlx::query(
                     r#"
                         UPDATE orders
-                        SET status = 'PAID', version = version + 1, updated_at = NOW()
-                        WHERE id = $1
+                        SET status = $1, version = version + 1, updated_at = NOW()
+                        WHERE id = $2
                     "#,
                 )
+                .bind(OrderStatus::Paid)
                 .bind(order.id)
                 .execute(&mut *tx)
                 .await?;
@@ -231,27 +233,40 @@ async fn reconcile_stale_orders(state: &AppState) -> Result<usize, sqlx::Error> 
                 .execute(&mut *tx)
                 .await?;
 
+                let reconciled_body = serde_json::json!({
+                    "success": true,
+                    "message": "Order reconciled as paid",
+                    "data": {
+                        "id": order.id,
+                        "status": OrderStatus::Paid,
+                        "total_amount": order.total_amount,
+                    }
+                });
+                let keys: Vec<String> = sqlx::query_scalar(
+                    r#"
+                        UPDATE idempotency_keys
+                        SET status = $1, response_code = 200, response_body = $2
+                        WHERE order_id = $3 AND status = $4
+                        RETURNING key
+                    "#,
+                )
+                .bind(IdempotencyStatus::Completed)
+                .bind(&reconciled_body)
+                .bind(order.id)
+                .bind(IdempotencyStatus::Processing)
+                .fetch_all(&mut *tx)
+                .await?;
+                cleared_idem_keys.extend(keys);
+
                 tx.commit().await?;
                 updated_events.push((order.id, OrderStatus::Paid));
             }
             "FAILED" | "EXPIRED" | "NOT_FOUND" => {
-                let (status_str, status_enum) = if gw_status == "FAILED" || current_status == OrderStatus::CreatingPayment {
-                    ("FAILED", OrderStatus::Failed)
+                let status_enum = if gw_status == "FAILED" || current_status == OrderStatus::CreatingPayment {
+                    OrderStatus::Failed
                 } else {
-                    ("EXPIRED", OrderStatus::Expired)
+                    OrderStatus::Expired
                 };
-
-                let items = sqlx::query_as::<_, StaleOrderItemRow>(
-                    r#"
-                        SELECT product_id, qty
-                        FROM order_items
-                        WHERE order_id = $1
-                        ORDER BY product_id ASC
-                    "#,
-                )
-                .bind(order.id)
-                .fetch_all(&mut *tx)
-                .await?;
 
                 sqlx::query(
                     r#"
@@ -260,24 +275,27 @@ async fn reconcile_stale_orders(state: &AppState) -> Result<usize, sqlx::Error> 
                         WHERE id = $2
                     "#,
                 )
-                .bind(status_str)
+                .bind(status_enum)
                 .bind(order.id)
                 .execute(&mut *tx)
                 .await?;
 
-                for item in items {
-                    sqlx::query(
-                        r#"
-                            UPDATE products
-                            SET stock = stock + $1, version = version + 1, updated_at = NOW()
-                            WHERE id = $2
-                        "#,
-                    )
-                    .bind(item.qty)
-                    .bind(item.product_id)
-                    .execute(&mut *tx)
-                    .await?;
-                }
+                restore_order_stock(&mut tx, order.id).await?;
+
+                let keys: Vec<String> = sqlx::query_scalar(
+                    r#"
+                        UPDATE idempotency_keys
+                        SET status = $1
+                        WHERE order_id = $2 AND status = $3
+                        RETURNING key
+                    "#,
+                )
+                .bind(IdempotencyStatus::Failed)
+                .bind(order.id)
+                .bind(IdempotencyStatus::Processing)
+                .fetch_all(&mut *tx)
+                .await?;
+                cleared_idem_keys.extend(keys);
 
                 tx.commit().await?;
                 restored_any_stock = true;
@@ -294,19 +312,17 @@ async fn reconcile_stale_orders(state: &AppState) -> Result<usize, sqlx::Error> 
         invalidate_products(&state.redis).await;
     }
 
+    for key in &cleared_idem_keys {
+        clear_redis_idempotency_lock(&state.redis, key).await;
+    }
+
     if !updated_events.is_empty() {
         for (order_id, status) in &updated_events {
             if let Ok(payload) = serde_json::to_string(&serde_json::json!({
                 "order_id": order_id,
                 "status": status,
             })) {
-                let mut redis_conn = state.redis.clone();
-                let channel = order_event_channel(*order_id);
-                let _ = tokio::time::timeout(
-                    Duration::from_millis(250),
-                    redis_conn.publish::<_, _, ()>(&channel, &payload),
-                )
-                .await;
+                publish_order_event(&state.redis, &state.order_events, *order_id, &payload).await;
             }
         }
         tracing::info!(
@@ -316,6 +332,42 @@ async fn reconcile_stale_orders(state: &AppState) -> Result<usize, sqlx::Error> 
     }
 
     Ok(updated_events.len())
+}
+
+async fn cleanup_idempotency_keys(state: &AppState) -> Result<(), sqlx::Error> {
+    let orphaned_keys: Vec<String> = sqlx::query_scalar(
+        r#"
+            UPDATE idempotency_keys
+            SET status = $1
+            WHERE status = $2
+              AND order_id IS NULL
+              AND created_at < NOW() - INTERVAL '10 minutes'
+            RETURNING key
+        "#,
+    )
+    .bind(IdempotencyStatus::Failed)
+    .bind(IdempotencyStatus::Processing)
+    .fetch_all(&state.db)
+    .await?;
+
+    for key in &orphaned_keys {
+        clear_redis_idempotency_lock(&state.redis, key).await;
+    }
+
+    let deleted = sqlx::query("DELETE FROM idempotency_keys WHERE expires_at <= NOW()")
+        .execute(&state.db)
+        .await?
+        .rows_affected();
+
+    if !orphaned_keys.is_empty() || deleted > 0 {
+        tracing::info!(
+            orphaned = orphaned_keys.len(),
+            deleted,
+            "Cleaned up idempotency keys"
+        );
+    }
+
+    Ok(())
 }
 
 async fn audit_ledger(state: &AppState) -> Result<(), sqlx::Error> {
@@ -412,6 +464,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ = cron_tick.tick() => {
                 if let Err(err) = reconcile_stale_orders(&state).await {
                     tracing::error!(error = %err, "Order reconciliation error");
+                }
+                if let Err(err) = cleanup_idempotency_keys(&state).await {
+                    tracing::error!(error = %err, "Idempotency cleanup error");
                 }
                 if let Err(err) = audit_ledger(&state).await {
                     tracing::error!(error = %err, "Ledger audit error");
