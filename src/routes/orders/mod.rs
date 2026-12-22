@@ -9,7 +9,7 @@ pub use list::*;
 pub use stream::*;
 
 use serde::{Deserialize, Serialize};
-use sqlx::{FromRow, Postgres, Transaction};
+use sqlx::{Postgres, Transaction};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -23,12 +23,6 @@ pub enum OrderStatus {
     Failed,
     Cancelled,
     Expired,
-}
-
-#[derive(FromRow)]
-struct OrderStockItemRow {
-    product_id: i32,
-    qty: i32,
 }
 
 pub fn is_terminal_order_status(status: OrderStatus) -> bool {
@@ -61,31 +55,24 @@ pub async fn restore_order_stock(
     tx: &mut Transaction<'_, Postgres>,
     order_id: Uuid,
 ) -> Result<(), sqlx::Error> {
-    let items = sqlx::query_as::<_, OrderStockItemRow>(
+    sqlx::query(
         r#"
-            SELECT product_id, qty
-            FROM order_items
-            WHERE order_id = $1
-            ORDER BY product_id ASC
+            UPDATE products p
+            SET stock = p.stock + oi.qty,
+                version = p.version + 1,
+                updated_at = NOW()
+            FROM (
+                SELECT product_id, qty
+                FROM order_items
+                WHERE order_id = $1
+                ORDER BY product_id ASC
+            ) oi
+            WHERE p.id = oi.product_id
         "#,
     )
     .bind(order_id)
-    .fetch_all(&mut **tx)
+    .execute(&mut **tx)
     .await?;
-
-    for item in items {
-        sqlx::query(
-            r#"
-                UPDATE products
-                SET stock = stock + $1, version = version + 1, updated_at = NOW()
-                WHERE id = $2
-            "#,
-        )
-        .bind(item.qty)
-        .bind(item.product_id)
-        .execute(&mut **tx)
-        .await?;
-    }
 
     Ok(())
 }

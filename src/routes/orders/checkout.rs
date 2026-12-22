@@ -118,28 +118,46 @@ async fn create_order_tx1(
     payload: &ProductCheckoutRequest,
 ) -> AppResult<(Uuid, i64, Vec<ProductCheckoutItemResponse>)> {
     let mut tx = db.begin().await?;
+
+    let product_ids: Vec<i32> = payload.items.iter().map(|i| i.product_id).collect();
+    let qtys: Vec<i32> = payload.items.iter().map(|i| i.qty).collect();
+
+    let updated_rows = sqlx::query_as::<_, ProductLockedRow>(
+        r#"
+            UPDATE products p
+            SET stock = p.stock - v.qty,
+                version = p.version + 1,
+                updated_at = NOW()
+            FROM unnest($1::int[], $2::int[]) AS v(id, qty)
+            WHERE p.id = v.id AND p.stock >= v.qty
+            RETURNING p.id, p.name, p.price_idr
+        "#,
+    )
+    .bind(&product_ids)
+    .bind(&qtys)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    if updated_rows.len() != payload.items.len() {
+        return Err(AppError::BadRequest(
+            "Insufficient stock or unknown product in checkout items".into(),
+        ));
+    }
+
     let mut total_amount: i64 = 0;
     let mut checkout_items = Vec::with_capacity(payload.items.len());
+    let mut unit_prices = Vec::with_capacity(payload.items.len());
 
     for item in &payload.items {
-        let product = sqlx::query_as::<_, ProductLockedRow>(
-            r#"
-                UPDATE products
-                SET stock = stock - $1, version = version + 1, updated_at = NOW()
-                WHERE id = $2 AND stock >= $1
-                RETURNING id, name, price_idr
-            "#,
-        )
-        .bind(item.qty)
-        .bind(item.product_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| {
-            AppError::BadRequest(format!(
-                "Insufficient stock for product {}",
-                item.product_id
-            ))
-        })?;
+        let product = updated_rows
+            .iter()
+            .find(|p| p.id == item.product_id)
+            .ok_or_else(|| {
+                AppError::BadRequest(format!(
+                    "Insufficient stock for product {}",
+                    item.product_id
+                ))
+            })?;
 
         let subtotal = product
             .price_idr
@@ -148,9 +166,10 @@ async fn create_order_tx1(
         total_amount = total_amount
             .checked_add(subtotal)
             .ok_or_else(|| AppError::BadRequest("Order total exceeds supported range".into()))?;
+        unit_prices.push(product.price_idr);
         checkout_items.push(ProductCheckoutItemResponse {
             id: product.id,
-            name: product.name,
+            name: product.name.clone(),
             price_idr: product.price_idr,
             qty: item.qty,
             subtotal_idr: subtotal,
@@ -177,20 +196,19 @@ async fn create_order_tx1(
     .execute(&mut *tx)
     .await?;
 
-    for item in &checkout_items {
-        sqlx::query(
-            r#"
-                INSERT INTO order_items (order_id, product_id, qty, unit_price)
-                VALUES ($1, $2, $3, $4)
-            "#,
-        )
-        .bind(order_id)
-        .bind(item.id)
-        .bind(item.qty)
-        .bind(item.price_idr)
-        .execute(&mut *tx)
-        .await?;
-    }
+    sqlx::query(
+        r#"
+            INSERT INTO order_items (order_id, product_id, qty, unit_price)
+            SELECT $1, v.product_id, v.qty, v.unit_price
+            FROM unnest($2::int[], $3::int[], $4::bigint[]) AS v(product_id, qty, unit_price)
+        "#,
+    )
+    .bind(order_id)
+    .bind(&product_ids)
+    .bind(&qtys)
+    .bind(&unit_prices)
+    .execute(&mut *tx)
+    .await?;
 
     attach_order_id(&mut tx, scoped_idem_key, order_id).await?;
 
@@ -206,7 +224,7 @@ enum GatewayOutcome {
 
 async fn charge_gateway(state: &AppState, order_id: Uuid, total_amount: i64) -> GatewayOutcome {
     let http_client = state.http.clone();
-    let gw_url = state.payment_gateway_url.clone();
+    let gw_url = state.config.payment_gateway_url.clone();
 
     let result = state
         .gateway_cb
