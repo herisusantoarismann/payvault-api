@@ -18,8 +18,33 @@ use crate::error::{AppError, AppResult};
 /// Redis Pub/Sub channel for broadcasting L1 cache invalidation across instances.
 pub const PRODUCTS_INVALIDATION_CHANNEL: &str = "cache:invalidate:products";
 
+/// Redis key holding the monotonically increasing products cache version.
+const PRODUCTS_CACHE_VERSION_KEY: &str = "products:version";
+
 /// Short timeout so unreachable Redis fails open quickly instead of blocking requests.
 const REDIS_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Returns the current products cache version (fail-open returns `0`).
+pub async fn get_products_cache_version(redis: &ConnectionManager) -> u64 {
+    let mut conn = redis.clone();
+    match tokio::time::timeout(
+        REDIS_TIMEOUT,
+        conn.get::<_, Option<u64>>(PRODUCTS_CACHE_VERSION_KEY),
+    )
+    .await
+    {
+        Ok(Ok(Some(v))) => v,
+        Ok(Ok(None)) => 0,
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "Failed to read products cache version from Redis");
+            0
+        }
+        Err(_) => {
+            tracing::warn!("Timed out reading products cache version from Redis");
+            0
+        }
+    }
+}
 
 /// L1 in-memory LRU cache (TTL 3 seconds) shared across all requests in this process.
 ///
@@ -116,63 +141,27 @@ pub fn compute_etag<T: Serialize>(value: &T) -> AppResult<String> {
     Ok(format!("\"{short_hex}\""))
 }
 
-/// Clears local L1 cache, deletes matching L2 keys in Redis, and broadcasts Pub/Sub invalidation.
+/// Clears local L1 cache, bumps the O(1) Redis version key, and broadcasts Pub/Sub invalidation.
 pub async fn invalidate_products(redis: &ConnectionManager) {
     L1_CACHE.invalidate_all();
 
     let mut conn = redis.clone();
 
-    // Non-blocking SCAN for cached product keys (e.g. products:all, products:q:...) in Redis
-    let mut cursor: u64 = 0;
-    let mut redis_available = true;
-    loop {
-        let scan_res = tokio::time::timeout(
-            REDIS_TIMEOUT,
-            redis::cmd("SCAN")
-                .arg(cursor)
-                .arg("MATCH")
-                .arg("products:*")
-                .arg("COUNT")
-                .arg(100)
-                .query_async::<(u64, Vec<String>)>(&mut conn),
-        )
-        .await;
-
-        match scan_res {
-            Ok(Ok((next_cursor, keys))) => {
-                if !keys.is_empty() {
-                    match tokio::time::timeout(REDIS_TIMEOUT, conn.del::<_, ()>(keys)).await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(err)) => {
-                            tracing::warn!(error = %err, "Failed to delete product keys from Redis");
-                        }
-                        Err(_) => {
-                            tracing::warn!("Timed out deleting product keys from Redis");
-                            redis_available = false;
-                            break;
-                        }
-                    }
-                }
-                cursor = next_cursor;
-                if cursor == 0 {
-                    break;
-                }
-            }
-            Ok(Err(err)) => {
-                tracing::warn!(error = %err, "Failed to scan product keys in Redis");
-                redis_available = false;
-                break;
-            }
-            Err(_) => {
-                tracing::warn!("Timed out scanning product keys in Redis");
-                redis_available = false;
-                break;
-            }
+    match tokio::time::timeout(
+        REDIS_TIMEOUT,
+        conn.incr::<_, _, u64>(PRODUCTS_CACHE_VERSION_KEY, 1),
+    )
+    .await
+    {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "Failed to increment products cache version in Redis");
+            return;
         }
-    }
-
-    if !redis_available {
-        return;
+        Err(_) => {
+            tracing::warn!("Timed out incrementing products cache version in Redis");
+            return;
+        }
     }
 
     match tokio::time::timeout(

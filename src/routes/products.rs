@@ -1,7 +1,7 @@
 use crate::{
     config::AppState,
     error::{AppError, AppResult},
-    infra::cache::{compute_etag, get_or_load, invalidate_products},
+    infra::cache::{compute_etag, get_or_load, get_products_cache_version, invalidate_products},
     middleware::auth::AdminUser,
     response::{ApiResponse, ErrorResponse},
 };
@@ -59,6 +59,17 @@ pub struct UpdateProductPriceRequest {
     stock: Option<i32>,
 }
 
+fn escape_ilike_pattern(raw: &str) -> String {
+    let mut escaped = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
 /// List products with trigram search and cursor pagination (infinite scroll).
 ///
 /// Supports optional `?q=` search (`pg_trgm`) and `ETag` / `If-None-Match` (`304 Not Modified`).
@@ -98,17 +109,18 @@ pub async fn get_products(
     let limit = params.limit.unwrap_or(20).clamp(1, 100);
 
     let q_key = normalized_q.as_deref().unwrap_or("all");
-    let cache_key = format!("products:q:{q_key}:c:{cursor}:l:{limit}");
+    let cache_version = get_products_cache_version(&state.redis).await;
+    let cache_key = format!("products:v{cache_version}:q:{q_key}:c:{cursor}:l:{limit}");
 
     let payload: ProductListResponse = get_or_load(&state.redis, &cache_key, 30, || async {
-        let q_for_db = normalized_q.clone();
+        let q_for_db = normalized_q.as_deref().map(escape_ilike_pattern);
 
         // Fetch limit + 1 rows so we know whether a next page exists without a COUNT(*) query.
         let mut rows = sqlx::query_as::<_, ProductItem>(
             r#"
             SELECT id, name, price_idr, stock
             FROM products
-            WHERE ($1::text IS NULL OR name ILIKE '%' || $1 || '%')
+            WHERE ($1::text IS NULL OR name ILIKE '%' || $1 || '%' ESCAPE '\')
               AND id > $2
             ORDER BY id ASC
             LIMIT $3
