@@ -17,6 +17,9 @@ use sqlx::FromRow;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+pub const ACCESS_TTL_SECS: usize = 900;
+pub const REFRESH_TTL_SECS: usize = 604_800;
+
 #[derive(Serialize, ToSchema, FromRow)]
 pub struct AccountResponse {
     pub id: Uuid,
@@ -58,10 +61,11 @@ pub(crate) fn build_auth_cookies(
     access_token: &str,
     refresh_token: &str,
 ) -> AppendHeaders<[(axum::http::HeaderName, String); 2]> {
-    let access_cookie =
-        format!("access_token={access_token}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=900");
+    let access_cookie = format!(
+        "access_token={access_token}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age={ACCESS_TTL_SECS}"
+    );
     let refresh_cookie = format!(
-        "refresh_token={refresh_token}; HttpOnly; Secure; SameSite=Lax; Path=/api/auth; Max-Age=604800"
+        "refresh_token={refresh_token}; HttpOnly; Secure; SameSite=Lax; Path=/api/auth; Max-Age={REFRESH_TTL_SECS}"
     );
     AppendHeaders([(SET_COOKIE, access_cookie), (SET_COOKIE, refresh_cookie)])
 }

@@ -4,7 +4,11 @@ use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation}
 use redis::AsyncCommands;
 use uuid::Uuid;
 
-use super::{build_auth_cookies, extract_cookie, Claims, RefreshClaims};
+use std::sync::LazyLock;
+
+use super::{
+    build_auth_cookies, extract_cookie, Claims, RefreshClaims, ACCESS_TTL_SECS, REFRESH_TTL_SECS,
+};
 use crate::{
     config::AppState,
     error::{AppError, AppResult},
@@ -28,6 +32,9 @@ const ROTATE_REFRESH_LUA: &str = r#"
     redis.call('SET', key, replacement, 'EX', ttl)
     return 'OK'
 "#;
+
+static ROTATE_REFRESH_SCRIPT: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(ROTATE_REFRESH_LUA));
 
 #[utoipa::path(
     post,
@@ -76,11 +83,11 @@ pub async fn refresh_token(
     let new_refresh_jti = Uuid::new_v4();
 
     // Atomic compare-and-swap rotation in Redis prevents concurrent refresh replays.
-    let status: String = redis::Script::new(ROTATE_REFRESH_LUA)
+    let status: String = ROTATE_REFRESH_SCRIPT
         .key(&redis_key)
         .arg(token_data.claims.jti.to_string())
         .arg(new_refresh_jti.to_string())
-        .arg(604_800i64)
+        .arg(REFRESH_TTL_SECS as i64)
         .invoke_async(&mut redis_conn)
         .await?;
 
@@ -103,7 +110,7 @@ pub async fn refresh_token(
         &Claims {
             jti: Uuid::new_v4(),
             sub: token_data.claims.sub,
-            exp: now + 900,
+            exp: now + ACCESS_TTL_SECS,
             iat: now,
         },
         &EncodingKey::from_secret(state.jwt_access_secret.as_bytes()),
@@ -116,7 +123,7 @@ pub async fn refresh_token(
             jti: new_refresh_jti,
             sub: token_data.claims.sub,
             family_id: token_data.claims.family_id,
-            exp: now + 604_800,
+            exp: now + REFRESH_TTL_SECS,
             iat: now,
         },
         &EncodingKey::from_secret(state.jwt_refresh_secret.as_bytes()),

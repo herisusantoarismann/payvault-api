@@ -1,3 +1,5 @@
+use std::sync::LazyLock;
+
 use chrono::Utc;
 use redis::aio::ConnectionManager;
 use uuid::Uuid;
@@ -21,6 +23,9 @@ const SLIDING_WINDOW_LUA: &str = r#"
     return 1
     "#;
 
+static SLIDING_WINDOW_SCRIPT: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(SLIDING_WINDOW_LUA));
+
 pub async fn check_rate_limit(
     redis: &ConnectionManager,
     key: &str,
@@ -30,7 +35,7 @@ pub async fn check_rate_limit(
     let now_ms = Utc::now().timestamp_millis();
     let mut conn = redis.clone();
 
-    let allowed: i32 = redis::Script::new(SLIDING_WINDOW_LUA)
+    let allowed: i32 = SLIDING_WINDOW_SCRIPT
         .key(key)
         .arg(now_ms)
         .arg(window_ms)

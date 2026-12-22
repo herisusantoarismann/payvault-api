@@ -1,6 +1,11 @@
-use argon2::{Argon2, PasswordHash, PasswordVerifier};
+use std::sync::LazyLock;
+
+use argon2::{
+    password_hash::{rand_core::OsRng, PasswordHasher, SaltString},
+    Argon2, PasswordHash, PasswordVerifier,
+};
 use axum::{extract::State, response::AppendHeaders, Json};
-use chrono::{Duration, Utc};
+use chrono::Utc;
 use jsonwebtoken::{encode, EncodingKey, Header};
 use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
@@ -9,7 +14,17 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 use validator::Validate;
 
-use super::{build_auth_cookies, AccountResponse, Claims, RefreshClaims};
+use super::{
+    build_auth_cookies, AccountResponse, Claims, RefreshClaims, ACCESS_TTL_SECS, REFRESH_TTL_SECS,
+};
+
+static DUMMY_PASSWORD_HASH: LazyLock<String> = LazyLock::new(|| {
+    let salt = SaltString::generate(&mut OsRng);
+    Argon2::default()
+        .hash_password(b"dummy-timing-equalizer-password", &salt)
+        .expect("dummy argon2 hash generation should succeed")
+        .to_string()
+});
 use crate::{
     config::AppState,
     error::{AppError, AppResult},
@@ -105,11 +120,14 @@ pub async fn login_user(
     )
     .bind(lowercase_email)
     .fetch_optional(&state.db)
-    .await?
-    .ok_or_else(|| AppError::Unauthorized("Invalid email or password".into()))?;
+    .await?;
 
-    let password_hash = user.password_hash;
     let password_input = payload.password;
+    let (password_hash, user_found) = match &user {
+        Some(u) => (u.password_hash.clone(), true),
+        None => (DUMMY_PASSWORD_HASH.clone(), false),
+    };
+
     tokio::task::spawn_blocking(move || {
         let parsed_hash = PasswordHash::new(&password_hash)
             .map_err(|_| AppError::Internal("Corrupted password hash format".into()))?;
@@ -120,16 +138,21 @@ pub async fn login_user(
     .await
     .map_err(|e| AppError::Internal(format!("Verify task failed: {e}")))??;
 
-    let now = Utc::now();
-    let exp_access_token = (now + Duration::minutes(15)).timestamp() as usize;
-    let exp_refresh_token = (now + Duration::days(7)).timestamp() as usize;
+    let user = match user {
+        Some(u) if user_found => u,
+        _ => return Err(AppError::Unauthorized("Invalid email or password".into())),
+    };
+
+    let now = Utc::now().timestamp() as usize;
+    let exp_access_token = now + ACCESS_TTL_SECS;
+    let exp_refresh_token = now + REFRESH_TTL_SECS;
     let family_id = Uuid::new_v4();
 
     let claims_access_token = Claims {
         jti: Uuid::new_v4(),
         sub: user.id,
         exp: exp_access_token,
-        iat: now.timestamp() as usize,
+        iat: now,
     };
 
     let claims_refresh_token = RefreshClaims {
@@ -137,7 +160,7 @@ pub async fn login_user(
         sub: user.id,
         family_id,
         exp: exp_refresh_token,
-        iat: now.timestamp() as usize,
+        iat: now,
     };
 
     let access_token = encode(
@@ -159,7 +182,7 @@ pub async fn login_user(
         .set_ex(
             format!("refresh_family:{family_id}"),
             claims_refresh_token.jti.to_string(),
-            604_800,
+            REFRESH_TTL_SECS as u64,
         )
         .await?;
 

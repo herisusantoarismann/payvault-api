@@ -23,7 +23,7 @@ use crate::{
 )]
 pub async fn delete_user(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    auth: AuthUser,
 ) -> AppResult<(
     AppendHeaders<[(HeaderName, String); 2]>,
     Json<MessageResponse>,
@@ -33,7 +33,7 @@ pub async fn delete_user(
     let balance: Option<i64> = sqlx::query_scalar(
         "SELECT cached_balance FROM accounts WHERE user_id = $1 AND account_type = 'USER_WALLET' FOR UPDATE",
     )
-    .bind(_auth.user_id)
+    .bind(auth.user_id)
     .fetch_optional(&mut *tx)
     .await?;
 
@@ -54,7 +54,7 @@ pub async fn delete_user(
         AND deleted_at IS NULL
     "#,
     )
-    .bind(_auth.user_id)
+    .bind(auth.user_id)
     .execute(&mut *tx)
     .await?;
 
@@ -68,11 +68,11 @@ pub async fn delete_user(
 
     let mut redis_conn = state.redis.clone();
     let now = Utc::now().timestamp() as usize;
-    let remaining_ttl = _auth.exp.saturating_sub(now);
+    let remaining_ttl = auth.exp.saturating_sub(now);
     if remaining_ttl > 0 {
         let _: () = redis_conn
             .set_ex(
-                format!("blacklist:{}", _auth.jti),
+                format!("blacklist:{}", auth.jti),
                 "1",
                 remaining_ttl as u64,
             )
