@@ -44,10 +44,11 @@ async fn setup() -> TestEnv {
 async fn setup_with_gateway(gateway_charge_url: Option<String>) -> TestEnv {
     dotenvy::dotenv().ok();
 
-    let database_url = std::env::var("DATABASE_TEST_URL")
-        .unwrap_or_else(|_| "postgres://payvault:payvault_dev_password@127.0.0.1:5433/payvault_test".to_string());
-    let redis_url = std::env::var("REDIS_TEST_URL")
-        .unwrap_or_else(|_| "redis://127.0.0.1:6379/1".to_string());
+    let database_url = std::env::var("DATABASE_TEST_URL").unwrap_or_else(|_| {
+        "postgres://payvault:payvault_dev_password@127.0.0.1:5433/payvault_test".to_string()
+    });
+    let redis_url =
+        std::env::var("REDIS_TEST_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379/1".to_string());
 
     let db = PgPoolOptions::new()
         .max_connections(25)
@@ -594,8 +595,13 @@ async fn webhook_failed_during_checkout_does_not_double_restore_stock() {
         .await
         .unwrap();
 
-    let (_uid, _aid, cookie) =
-        register_and_login(&client, &env.base_url, "double@test.local", "StrongPass123!").await;
+    let (_uid, _aid, cookie) = register_and_login(
+        &client,
+        &env.base_url,
+        "double@test.local",
+        "StrongPass123!",
+    )
+    .await;
 
     let checkout = {
         let c = client.clone();
@@ -698,10 +704,11 @@ async fn webhook_paid_resolves_idempotency_key_after_ambiguous_checkout() {
 
     assert_eq!(send_checkout().await.unwrap().status().as_u16(), 503);
 
-    let order_id: Uuid = sqlx::query_scalar("SELECT id FROM orders WHERE status = 'CREATING_PAYMENT'")
-        .fetch_one(&env.db)
-        .await
-        .unwrap();
+    let order_id: Uuid =
+        sqlx::query_scalar("SELECT id FROM orders WHERE status = 'CREATING_PAYMENT'")
+            .fetch_one(&env.db)
+            .await
+            .unwrap();
 
     // Before the webhook, a retry is correctly told the checkout is still processing.
     assert_eq!(send_checkout().await.unwrap().status().as_u16(), 409);
@@ -728,4 +735,158 @@ async fn webhook_paid_resolves_idempotency_key_after_ambiguous_checkout() {
     let body: Value = replay.json().await.unwrap();
     assert_eq!(body["data"]["id"], json!(order_id));
     assert_eq!(body["data"]["status"], "PAID");
+}
+
+#[tokio::test]
+async fn refresh_token_rotation_and_reuse_revokes_family() {
+    let _guard = TEST_LOCK.lock().await;
+    let env = setup().await;
+    let client = Client::new();
+
+    let (_uid, _aid, initial_cookie) = register_and_login(
+        &client,
+        &env.base_url,
+        "rotate@test.local",
+        "StrongPass123!",
+    )
+    .await;
+
+    let refresh1 = client
+        .post(format!("{}/api/auth/refresh", env.base_url))
+        .header(header::COOKIE, &initial_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refresh1.status().as_u16(), 200);
+
+    let rotated_cookie = refresh1
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter_map(|s| s.split(';').next())
+        .collect::<Vec<_>>()
+        .join("; ");
+
+    // Replaying the old refresh token must fail and revoke the whole session family.
+    let reuse = client
+        .post(format!("{}/api/auth/refresh", env.base_url))
+        .header(header::COOKIE, &initial_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reuse.status().as_u16(), 401);
+
+    let after_revoke = client
+        .post(format!("{}/api/auth/refresh", env.base_url))
+        .header(header::COOKIE, &rotated_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_revoke.status().as_u16(), 401);
+}
+
+#[tokio::test]
+async fn login_rate_limit_blocks_sixth_attempt() {
+    let _guard = TEST_LOCK.lock().await;
+    let env = setup().await;
+    let client = Client::new();
+
+    let reg = client
+        .post(format!("{}/api/auth/register", env.base_url))
+        .json(&json!({ "email": "rl@test.local", "password": "StrongPass123!" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg.status().as_u16(), 201);
+
+    for _ in 0..5 {
+        let res = client
+            .post(format!("{}/api/auth/login", env.base_url))
+            .json(&json!({ "email": "rl@test.local", "password": "WrongPassword123!" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status().as_u16(), 401);
+    }
+
+    let sixth = client
+        .post(format!("{}/api/auth/login", env.base_url))
+        .json(&json!({ "email": "rl@test.local", "password": "WrongPassword123!" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sixth.status().as_u16(), 429);
+}
+
+#[tokio::test]
+async fn cancel_order_enforces_if_match_and_restores_stock() {
+    let _guard = TEST_LOCK.lock().await;
+    let env = setup().await;
+    let client = Client::new();
+
+    sqlx::query("INSERT INTO products (name, price_idr, stock) VALUES ('Stand', 100000, 5)")
+        .execute(&env.db)
+        .await
+        .unwrap();
+
+    let (_uid, _aid, cookie) = register_and_login(
+        &client,
+        &env.base_url,
+        "cancel@test.local",
+        "StrongPass123!",
+    )
+    .await;
+
+    let co: Value = client
+        .post(format!("{}/api/checkout", env.base_url))
+        .header(header::COOKIE, &cookie)
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({
+            "items": [{ "productId": 1, "qty": 2 }],
+            "expectedTotal": 200000
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let order_id = co["data"]["id"].as_str().unwrap();
+
+    let stale = client
+        .post(format!("{}/api/orders/{order_id}/cancel", env.base_url))
+        .header(header::COOKIE, &cookie)
+        .header(header::IF_MATCH, "99")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status().as_u16(), 412);
+
+    let ok = client
+        .post(format!("{}/api/orders/{order_id}/cancel", env.base_url))
+        .header(header::COOKIE, &cookie)
+        .header(header::IF_MATCH, "\"2\"")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status().as_u16(), 200);
+    let ok_json: Value = ok.json().await.unwrap();
+    assert_eq!(ok_json["data"]["status"], "CANCELLED");
+    assert_eq!(ok_json["data"]["version"], 3);
+
+    let again = client
+        .post(format!("{}/api/orders/{order_id}/cancel", env.base_url))
+        .header(header::COOKIE, &cookie)
+        .header(header::IF_MATCH, "3")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(again.status().as_u16(), 409);
+
+    let final_stock: i32 = sqlx::query_scalar("SELECT stock FROM products WHERE id = 1")
+        .fetch_one(&env.db)
+        .await
+        .unwrap();
+    assert_eq!(final_stock, 5);
 }
