@@ -46,3 +46,19 @@ pub enum OutboxTier {
     Critical,
     Bulk,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema, sqlx::Type)]
+#[sqlx(type_name = "text", rename_all = "SCREAMING_SNAKE_CASE")]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum TopupStatus {
+    Pending,
+    Succeeded,
+    Failed,
+    Expired,
+}
+
+impl TopupStatus {
+    pub fn is_terminal(self) -> bool {
+        !matches!(self, TopupStatus::Pending)
+    }
+}

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE wallet_topups\n            SET status = $1, updated_at = NOW()\n            WHERE id = $2 AND status = $3\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "faec0782078c23dfbb63b1eaefaf4d47932c6973ea5c9e4be74f7ab0f1494bb8"
+}

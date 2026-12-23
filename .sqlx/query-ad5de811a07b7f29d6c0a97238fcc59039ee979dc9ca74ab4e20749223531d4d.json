@@ -1,0 +1,47 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE wallet_topups\n            SET payment_url = $1, updated_at = NOW()\n            WHERE id = $2\n            RETURNING id, amount, status AS \"status: TopupStatus\", payment_url, created_at\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "amount",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "status: TopupStatus",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "payment_url",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "created_at",
+        "type_info": "Timestamptz"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "ad5de811a07b7f29d6c0a97238fcc59039ee979dc9ca74ab4e20749223531d4d"
+}

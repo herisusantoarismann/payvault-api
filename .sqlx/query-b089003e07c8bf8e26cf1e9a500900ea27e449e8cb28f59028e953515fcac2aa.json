@@ -1,0 +1,48 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO wallet_topups (user_id, account_id, amount)\n            SELECT $1, a.id, $3\n            FROM accounts a\n            WHERE a.user_id = $1 AND a.account_type = $2\n            RETURNING id, amount, status AS \"status: TopupStatus\", payment_url, created_at\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "amount",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "status: TopupStatus",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "payment_url",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "created_at",
+        "type_info": "Timestamptz"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "b089003e07c8bf8e26cf1e9a500900ea27e449e8cb28f59028e953515fcac2aa"
+}

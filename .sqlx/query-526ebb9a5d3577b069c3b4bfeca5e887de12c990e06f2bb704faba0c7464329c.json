@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE accounts\n            SET cached_balance = cached_balance\n                + CASE WHEN id = $2 THEN -$1::bigint ELSE $1::bigint END\n            WHERE id = ANY(ARRAY[$2, $3]::uuid[])\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "526ebb9a5d3577b069c3b4bfeca5e887de12c990e06f2bb704faba0c7464329c"
+}

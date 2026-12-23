@@ -17,7 +17,10 @@ use crate::{
         order_events::publish_order_event,
     },
     response::{ApiResponse, ErrorResponse, MessageResponse},
-    routes::orders::{restore_order_stock, OrderStatus},
+    routes::{
+        orders::{restore_order_stock, OrderStatus},
+        topups::{apply_topup_webhook, lock_topup_for_webhook},
+    },
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, ToSchema)]
@@ -30,7 +33,9 @@ pub enum PaymentWebhookEvent {
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct PaymentWebhookPayload {
-    pub order_id: Uuid,
+    /// Merchant reference sent with the charge: an order id or a wallet top-up id.
+    #[serde(alias = "order_id")]
+    pub reference_id: Uuid,
     pub event: PaymentWebhookEvent,
     pub amount: i64,
 }
@@ -60,8 +65,8 @@ struct OrderWebhookRow {
         (status = 200, description = "Webhook processed or already handled idempotently", body = MessageResponse),
         (status = 400, description = "Invalid JSON payload or payment amount mismatch", body = ErrorResponse),
         (status = 401, description = "Missing or invalid X-Signature header", body = ErrorResponse),
-        (status = 404, description = "Order not found", body = ErrorResponse),
-        (status = 409, description = "Order cannot transition from its current status", body = ErrorResponse),
+        (status = 404, description = "Order or top-up not found", body = ErrorResponse),
+        (status = 409, description = "Order or top-up cannot transition from its current status", body = ErrorResponse),
     )
 )]
 pub async fn payment_webhook(
@@ -89,6 +94,13 @@ pub async fn payment_webhook(
 
     let mut tx = state.db.begin().await?;
 
+    // References are UUIDs, so a top-up id can never collide with an order id.
+    if let Some(topup) = lock_topup_for_webhook(&mut tx, payload.reference_id).await? {
+        let message = apply_topup_webhook(&mut tx, topup, payload.event, payload.amount).await?;
+        tx.commit().await?;
+        return Ok(ApiResponse::ok_message(message));
+    }
+
     let order = sqlx::query_as!(
         OrderWebhookRow,
         r#"
@@ -97,11 +109,11 @@ pub async fn payment_webhook(
             WHERE id = $1
             FOR UPDATE
         "#,
-        payload.order_id,
+        payload.reference_id,
     )
     .fetch_optional(&mut *tx)
     .await?
-    .ok_or_else(|| AppError::NotFound("Order not found".into()))?;
+    .ok_or_else(|| AppError::NotFound("Order or top-up not found".into()))?;
 
     if order.status == OrderStatus::Paid {
         return Ok(ApiResponse::ok_message("Already processed"));

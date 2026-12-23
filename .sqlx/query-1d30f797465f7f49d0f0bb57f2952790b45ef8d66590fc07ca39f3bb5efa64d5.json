@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO accounts (user_id, account_type, cached_balance)\n            VALUES (NULL, $1, 0)\n            ON CONFLICT (account_type) WHERE user_id IS NULL DO NOTHING\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1d30f797465f7f49d0f0bb57f2952790b45ef8d66590fc07ca39f3bb5efa64d5"
+}

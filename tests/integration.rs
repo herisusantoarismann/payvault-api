@@ -586,7 +586,14 @@ async fn spawn_fake_gateway(status: u16, release: Option<Arc<Notify>>) -> String
                 if let Some(release) = release {
                     release.notified().await;
                 }
-                axum::http::StatusCode::from_u16(status).unwrap()
+                // A 2xx must carry a charge body; non-2xx bodies are ignored by the API.
+                (
+                    axum::http::StatusCode::from_u16(status).unwrap(),
+                    axum::Json(json!({
+                        "payment_url": "https://fake-gateway.test/pay",
+                        "gateway_ref": "FAKE-1"
+                    })),
+                )
             }
         }),
     );
@@ -1104,5 +1111,214 @@ async fn drain_outbox_processes_backlog_larger_than_one_batch() {
             .await
             .unwrap();
     assert_eq!(pending, 0);
+}
+
+async fn create_topup(
+    client: &Client,
+    base_url: &str,
+    cookie: &str,
+    key: Uuid,
+    amount: i64,
+) -> (u16, Value) {
+    let res = client
+        .post(format!("{base_url}/api/wallet/topups"))
+        .header(header::COOKIE, cookie)
+        .header("Idempotency-Key", key.to_string())
+        .json(&json!({ "amount": amount }))
+        .send()
+        .await
+        .unwrap();
+    let status = res.status().as_u16();
+    (status, res.json().await.unwrap())
+}
+
+async fn wallet_balance(client: &Client, base_url: &str, cookie: &str) -> i64 {
+    let body: Value = client
+        .get(format!("{base_url}/api/wallet"))
+        .header(header::COOKIE, cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    body["data"]["balance"].as_i64().unwrap()
+}
+
+#[tokio::test]
+async fn topup_paid_webhook_credits_wallet_once_with_balanced_ledger() {
+    let _guard = TEST_LOCK.lock().await;
+    let env = setup().await;
+    let client = Client::new();
+
+    let (_, _, cookie_a) =
+        register_and_login(&client, &env.base_url, "topa@test.local", "StrongPass123!").await;
+    let (uid_b, _, cookie_b) =
+        register_and_login(&client, &env.base_url, "topb@test.local", "StrongPass123!").await;
+
+    let key = Uuid::new_v4();
+    let (status, body) = create_topup(&client, &env.base_url, &cookie_a, key, 150_000).await;
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["data"]["status"], "PENDING");
+    assert!(body["data"]["payment_url"]
+        .as_str()
+        .unwrap()
+        .contains("/pay/"));
+    let topup_id = body["data"]["id"].as_str().unwrap().to_string();
+
+    // Same Idempotency-Key replays the same top-up instead of creating a second one.
+    let (status, replay) = create_topup(&client, &env.base_url, &cookie_a, key, 150_000).await;
+    assert_eq!(status, 201);
+    assert_eq!(replay["data"]["id"], topup_id.as_str());
+
+    // Another user cannot see it.
+    let other = client
+        .get(format!("{}/api/wallet/topups/{topup_id}", env.base_url))
+        .header(header::COOKIE, &cookie_b)
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16();
+    assert_eq!(other, 404);
+
+    // The gateway retries the PAID webhook concurrently; the wallet is credited exactly once.
+    let mut handles = Vec::new();
+    for _ in 0..5 {
+        let c = client.clone();
+        let base = env.base_url.clone();
+        let id = topup_id.clone();
+        handles.push(tokio::spawn(async move {
+            send_signed_webhook(
+                &c,
+                &base,
+                json!({ "reference_id": id, "event": "PAID", "amount": 150_000 }),
+            )
+            .await
+        }));
+    }
+    for h in handles {
+        assert_eq!(h.await.unwrap(), 200);
+    }
+
+    assert_eq!(
+        wallet_balance(&client, &env.base_url, &cookie_a).await,
+        150_000
+    );
+
+    let topup: Value = client
+        .get(format!("{}/api/wallet/topups/{topup_id}", env.base_url))
+        .header(header::COOKIE, &cookie_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(topup["data"]["status"], "SUCCEEDED");
+
+    let (entries, ledger_sum, clearing_balance): (i64, i64, i64) = sqlx::query_as(
+        r#"
+            SELECT
+                (SELECT COUNT(*) FROM ledger_entries WHERE reference_id = $1)::BIGINT,
+                (SELECT COALESCE(SUM(amount), 0) FROM ledger_entries)::BIGINT,
+                (SELECT cached_balance FROM accounts
+                 WHERE user_id IS NULL AND account_type = 'SYSTEM_CLEARING')
+        "#,
+    )
+    .bind(&topup_id)
+    .fetch_one(&env.db)
+    .await
+    .unwrap();
+    assert_eq!(entries, 2, "one TOPUP_OUT + one TOPUP_IN");
+    assert_eq!(ledger_sum, 0);
+    assert_eq!(clearing_balance, -150_000);
+
+    // The funded wallet can now actually be used.
+    let transfer = client
+        .post(format!("{}/api/wallet/transfer", env.base_url))
+        .header(header::COOKIE, &cookie_a)
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(&json!({ "to_user_id": uid_b, "amount": 50_000 }))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16();
+    assert_eq!(transfer, 200);
+    assert_eq!(
+        wallet_balance(&client, &env.base_url, &cookie_a).await,
+        100_000
+    );
+    assert_eq!(
+        wallet_balance(&client, &env.base_url, &cookie_b).await,
+        50_000
+    );
+}
+
+#[tokio::test]
+async fn topup_webhook_rejects_wrong_amount_and_paid_after_expiry() {
+    let _guard = TEST_LOCK.lock().await;
+    let env = setup().await;
+    let client = Client::new();
+
+    let (_, _, cookie) =
+        register_and_login(&client, &env.base_url, "topx@test.local", "StrongPass123!").await;
+    let (status, body) =
+        create_topup(&client, &env.base_url, &cookie, Uuid::new_v4(), 75_000).await;
+    assert_eq!(status, 201, "{body}");
+    let topup_id = body["data"]["id"].as_str().unwrap().to_string();
+
+    let wrong_amount = send_signed_webhook(
+        &client,
+        &env.base_url,
+        json!({ "reference_id": topup_id, "event": "PAID", "amount": 1 }),
+    )
+    .await;
+    assert_eq!(wrong_amount, 400);
+
+    let expired = send_signed_webhook(
+        &client,
+        &env.base_url,
+        json!({ "reference_id": topup_id, "event": "EXPIRED", "amount": 75_000 }),
+    )
+    .await;
+    assert_eq!(expired, 200);
+
+    let late_paid = send_signed_webhook(
+        &client,
+        &env.base_url,
+        json!({ "reference_id": topup_id, "event": "PAID", "amount": 75_000 }),
+    )
+    .await;
+    assert_eq!(late_paid, 409);
+
+    assert_eq!(wallet_balance(&client, &env.base_url, &cookie).await, 0);
+    let ledger_rows: i64 = sqlx::query_scalar("SELECT COUNT(*)::BIGINT FROM ledger_entries")
+        .fetch_one(&env.db)
+        .await
+        .unwrap();
+    assert_eq!(ledger_rows, 0);
+}
+
+#[tokio::test]
+async fn topup_rejected_by_gateway_is_marked_failed() {
+    let _guard = TEST_LOCK.lock().await;
+    let gateway_url = spawn_fake_gateway(400, None).await;
+    let env = setup_with_gateway(Some(gateway_url)).await;
+    let client = Client::new();
+
+    let (uid, _, cookie) =
+        register_and_login(&client, &env.base_url, "topf@test.local", "StrongPass123!").await;
+    let (status, _) = create_topup(&client, &env.base_url, &cookie, Uuid::new_v4(), 20_000).await;
+    assert_eq!(status, 400);
+
+    let topup_status: String =
+        sqlx::query_scalar("SELECT status FROM wallet_topups WHERE user_id = $1")
+            .bind(uid)
+            .fetch_one(&env.db)
+            .await
+            .unwrap();
+    assert_eq!(topup_status, "FAILED");
 }
 
