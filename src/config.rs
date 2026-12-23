@@ -13,7 +13,7 @@ use crate::infra::{
 
 const MIN_SECRET_LEN: usize = 32;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
     pub app_host: String,
     pub app_port: u16,
@@ -30,6 +30,47 @@ pub struct Config {
     pub enable_mock_gateway: bool,
     /// Reverse proxies whose `X-Forwarded-For` header is trusted for client IP detection.
     pub trusted_proxies: Vec<IpAddr>,
+}
+
+const REDACTED: &str = "[REDACTED]";
+
+/// Replaces the password in a `scheme://user:password@host/...` URL with `[REDACTED]`.
+fn redact_url_password(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let Some((credentials, host)) = rest.rsplit_once('@') else {
+        return url.to_string();
+    };
+    match credentials.split_once(':') {
+        Some((user, _password)) => format!("{scheme}://{user}:{REDACTED}@{host}"),
+        None => url.to_string(),
+    }
+}
+
+// Hand-written so secrets never reach logs or panic messages via `{:?}`.
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("app_host", &self.app_host)
+            .field("app_port", &self.app_port)
+            .field("database_url", &redact_url_password(&self.database_url))
+            .field("redis_url", &redact_url_password(&self.redis_url))
+            .field("db_max_connections", &self.db_max_connections)
+            .field("run_migrations", &self.run_migrations)
+            .field("jwt_access_secret", &REDACTED)
+            .field("jwt_refresh_secret", &REDACTED)
+            .field("webhook_hmac_secret", &REDACTED)
+            .field("payment_gateway_url", &self.payment_gateway_url)
+            .field(
+                "payment_gateway_status_url",
+                &self.payment_gateway_status_url,
+            )
+            .field("allowed_origin", &self.allowed_origin)
+            .field("enable_mock_gateway", &self.enable_mock_gateway)
+            .field("trusted_proxies", &self.trusted_proxies)
+            .finish()
+    }
 }
 
 /// Parses a comma-separated list of IP addresses (empty entries are ignored).
@@ -197,6 +238,38 @@ mod tests {
     #[test]
     fn config_accepts_valid_values() {
         assert!(valid_config().validate().is_ok());
+    }
+
+    #[test]
+    fn debug_output_redacts_secrets_and_url_passwords() {
+        let mut cfg = valid_config();
+        cfg.database_url = "postgres://payvault:db-pass-123@localhost:5432/db".into();
+        cfg.redis_url = "redis://:redis-pass-456@localhost:6379/0".into();
+        let out = format!("{cfg:?}");
+
+        for secret in [
+            cfg.jwt_access_secret.as_str(),
+            cfg.jwt_refresh_secret.as_str(),
+            cfg.webhook_hmac_secret.as_str(),
+            "db-pass-123",
+            "redis-pass-456",
+        ] {
+            assert!(!out.contains(secret), "leaked {secret} in {out}");
+        }
+        assert!(out.contains("postgres://payvault:[REDACTED]@localhost:5432/db"));
+        assert!(out.contains("redis://:[REDACTED]@localhost:6379/0"));
+    }
+
+    #[test]
+    fn redact_url_password_leaves_urls_without_password_untouched() {
+        assert_eq!(
+            redact_url_password("redis://localhost:6379/0"),
+            "redis://localhost:6379/0"
+        );
+        assert_eq!(
+            redact_url_password("postgres://user@host/db"),
+            "postgres://user@host/db"
+        );
     }
 
     #[test]
