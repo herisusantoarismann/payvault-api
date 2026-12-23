@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::sync::{atomic::AtomicBool, Arc};
 use std::time::Duration;
 
@@ -27,6 +28,20 @@ pub struct Config {
     pub payment_gateway_status_url: String,
     pub allowed_origin: String,
     pub enable_mock_gateway: bool,
+    /// Reverse proxies whose `X-Forwarded-For` header is trusted for client IP detection.
+    pub trusted_proxies: Vec<IpAddr>,
+}
+
+/// Parses a comma-separated list of IP addresses (empty entries are ignored).
+pub fn parse_trusted_proxies(raw: &str) -> Result<Vec<IpAddr>, String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.parse::<IpAddr>()
+                .map_err(|_| format!("TRUSTED_PROXIES contains an invalid IP address: {s}"))
+        })
+        .collect()
 }
 
 impl Config {
@@ -61,6 +76,8 @@ impl Config {
                 _ => None,
             })
             .unwrap_or(cfg!(debug_assertions));
+        let trusted_proxies =
+            parse_trusted_proxies(&std::env::var("TRUSTED_PROXIES").unwrap_or_default())?;
 
         let config = Self {
             app_host,
@@ -76,6 +93,7 @@ impl Config {
             payment_gateway_status_url,
             allowed_origin,
             enable_mock_gateway,
+            trusted_proxies,
         };
         config.validate()?;
         Ok(config)
@@ -172,12 +190,26 @@ mod tests {
             payment_gateway_status_url: "http://localhost:8080/mock/gateway/status".into(),
             allowed_origin: "http://localhost:3000".into(),
             enable_mock_gateway: true,
+            trusted_proxies: Vec::new(),
         }
     }
 
     #[test]
     fn config_accepts_valid_values() {
         assert!(valid_config().validate().is_ok());
+    }
+
+    #[test]
+    fn trusted_proxies_parse_ip_list_and_reject_garbage() {
+        assert_eq!(parse_trusted_proxies("").unwrap(), Vec::<IpAddr>::new());
+        assert_eq!(
+            parse_trusted_proxies(" 10.0.0.1, ::1 ,").unwrap(),
+            vec![
+                "10.0.0.1".parse::<IpAddr>().unwrap(),
+                "::1".parse::<IpAddr>().unwrap()
+            ]
+        );
+        assert!(parse_trusted_proxies("10.0.0.1,not-an-ip").is_err());
     }
 
     #[test]

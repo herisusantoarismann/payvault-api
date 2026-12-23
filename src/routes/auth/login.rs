@@ -97,7 +97,11 @@ pub async fn login_user(
 )> {
     payload.validate()?;
 
-    let client_ip = extract_client_ip(&headers, connect_info.as_ref());
+    let client_ip = extract_client_ip(
+        &headers,
+        connect_info.as_ref(),
+        &state.config.trusted_proxies,
+    );
     check_rate_limit(
         &state.redis,
         &format!("rate_limit:login:ip:{client_ip}"),

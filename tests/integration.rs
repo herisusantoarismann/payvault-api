@@ -109,6 +109,7 @@ async fn setup_with_gateway_urls(
             .unwrap_or_else(|| format!("{base_url}/mock/gateway/status")),
         allowed_origin: "http://localhost:3000".to_string(),
         enable_mock_gateway: true,
+        trusted_proxies: Vec::new(),
     };
     config.validate().expect("valid test config");
 
@@ -1043,3 +1044,36 @@ async fn reconcile_stale_orders_resolves_paid_and_missing_orders() {
 
     status_server.abort();
 }
+
+#[tokio::test]
+async fn register_ip_rate_limit_ignores_spoofed_forwarded_for() {
+    let _guard = TEST_LOCK.lock().await;
+    let env = setup().await;
+    let client = Client::new();
+
+    // The register limit is 10 per minute per IP. Rotating X-Forwarded-For must not help,
+    // because the test client is not a trusted proxy.
+    let mut statuses = Vec::new();
+    for i in 0..11 {
+        let status = client
+            .post(format!("{}/api/auth/register", env.base_url))
+            .header("X-Forwarded-For", format!("198.51.100.{i}"))
+            .json(&json!({
+                "email": format!("spoof{i}@test.local"),
+                "password": "StrongPass123!"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16();
+        statuses.push(status);
+    }
+
+    assert!(
+        statuses[..10].iter().all(|&s| s == 201),
+        "statuses: {statuses:?}"
+    );
+    assert_eq!(statuses[10], 429, "statuses: {statuses:?}");
+}
+

@@ -97,7 +97,11 @@ pub async fn register_user(
 ) -> AppResult<(StatusCode, Json<ApiResponse<UserRegisterResponse>>)> {
     payload.validate()?;
 
-    let client_ip = extract_client_ip(&headers, connect_info.as_ref());
+    let client_ip = extract_client_ip(
+        &headers,
+        connect_info.as_ref(),
+        &state.config.trusted_proxies,
+    );
     check_rate_limit(
         &state.redis,
         &format!("rate_limit:register:ip:{client_ip}"),
