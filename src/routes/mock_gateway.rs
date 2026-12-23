@@ -31,7 +31,9 @@ pub async fn mock_status(Path(order_id): Path<Uuid>) -> AppResult<Json<MockStatu
 
 #[derive(Deserialize, ToSchema)]
 pub struct MockChargeRequest {
-    pub order_id: Uuid,
+    /// Merchant reference: an order id or a wallet top-up id.
+    #[serde(alias = "order_id")]
+    pub reference_id: Uuid,
     pub amount: i64,
     /// Optional simulation mode: "ok" (default), "fail" (503), or "slow" (sleep 6s).
     pub mode: Option<String>,
@@ -81,7 +83,10 @@ pub async fn mock_charge(
     }
 
     Ok(Json(MockChargeResponse {
-        payment_url: format!("https://mock-pay.payvault.local/pay/{}", payload.order_id),
+        payment_url: format!(
+            "https://mock-pay.payvault.local/pay/{}",
+            payload.reference_id
+        ),
         gateway_ref: format!("MOCK-{}", Uuid::new_v4()),
     }))
 }
@@ -96,7 +101,7 @@ mod tests {
     async fn mock_charge_returns_payment_url_by_default() {
         let order_id = Uuid::new_v4();
         let res = mock_charge(Json(MockChargeRequest {
-            order_id,
+            reference_id: order_id,
             amount: 50_000,
             mode: None,
         }))
@@ -113,7 +118,7 @@ mod tests {
     #[tokio::test]
     async fn mock_charge_returns_503_in_fail_mode() {
         let err = mock_charge(Json(MockChargeRequest {
-            order_id: Uuid::new_v4(),
+            reference_id: Uuid::new_v4(),
             amount: 50_000,
             mode: Some("fail".to_string()),
         }))
