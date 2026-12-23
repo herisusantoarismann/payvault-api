@@ -1438,3 +1438,110 @@ async fn topup_started_during_account_deletion_waits_and_is_rejected() {
     assert_eq!(rows, 0, "no PENDING top-up may exist for a deleted user");
 }
 
+#[tokio::test]
+async fn webhook_paid_before_gateway_response_keeps_order_paid() {
+    let _guard = TEST_LOCK.lock().await;
+    // The user pays so fast that the PAID webhook lands before the charge response returns.
+    let release = Arc::new(Notify::new());
+    let gateway_url = spawn_fake_gateway(200, Some(release.clone())).await;
+    let env = setup_with_gateway(Some(gateway_url)).await;
+    let client = Client::new();
+
+    sqlx::query("INSERT INTO products (name, price_idr, stock) VALUES ('Keyboard', 1000, 5)")
+        .execute(&env.db)
+        .await
+        .unwrap();
+
+    let (_uid, _aid, cookie) =
+        register_and_login(&client, &env.base_url, "fast@test.local", "StrongPass123!").await;
+
+    let idem_key = Uuid::new_v4();
+    let checkout_body = json!({
+        "items": [{ "product_id": 1, "qty": 2 }],
+        "expected_total": 2000
+    });
+    let checkout = {
+        let c = client.clone();
+        let url = format!("{}/api/checkout", env.base_url);
+        let ck = cookie.clone();
+        let body = checkout_body.clone();
+        tokio::spawn(async move {
+            let res = c
+                .post(url)
+                .header(header::COOKIE, ck)
+                .header("Idempotency-Key", idem_key.to_string())
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            let status = res.status().as_u16();
+            (status, res.json::<Value>().await.unwrap())
+        })
+    };
+
+    // Wait until Tx #1 committed the order and the API is blocked on the gateway.
+    let mut order_id = None;
+    for _ in 0..100 {
+        order_id = sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM orders WHERE status = 'CREATING_PAYMENT'",
+        )
+        .fetch_optional(&env.db)
+        .await
+        .unwrap();
+        if order_id.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let order_id = order_id.expect("checkout should create a CREATING_PAYMENT order");
+
+    let wh = send_signed_webhook(
+        &client,
+        &env.base_url,
+        json!({ "reference_id": order_id, "event": "PAID", "amount": 2000 }),
+    )
+    .await;
+    assert_eq!(wh, 200, "CREATING_PAYMENT -> PAID must be allowed");
+
+    // Now the gateway answers 200 with a payment link.
+    release.notify_one();
+    let (status, body) = checkout.await.unwrap();
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(
+        body["data"]["status"], "PAID",
+        "response must report the real status"
+    );
+
+    let (order_status, receipts, stock): (String, i64, i32) = sqlx::query_as(
+        r#"
+            SELECT
+                (SELECT status FROM orders WHERE id = $1),
+                (SELECT COUNT(*) FROM outbox_events WHERE event_type = 'SEND_RECEIPT')::BIGINT,
+                (SELECT stock FROM products WHERE id = 1)
+        "#,
+    )
+    .bind(order_id)
+    .fetch_one(&env.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        order_status, "PAID",
+        "a late gateway response must not move PAID back"
+    );
+    assert_eq!(receipts, 1);
+    assert_eq!(stock, 3, "stock stays reserved for the paid order");
+
+    // Retrying with the same Idempotency-Key replays the PAID result.
+    let replay = client
+        .post(format!("{}/api/checkout", env.base_url))
+        .header(header::COOKIE, &cookie)
+        .header("Idempotency-Key", idem_key.to_string())
+        .json(&checkout_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status().as_u16(), 201);
+    let replay: Value = replay.json().await.unwrap();
+    assert_eq!(replay["data"]["id"], order_id.to_string());
+    assert_eq!(replay["data"]["status"], "PAID");
+}
