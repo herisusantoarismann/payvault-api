@@ -29,7 +29,7 @@ use crate::{
     },
     middleware::auth::AuthUser,
     response::{ApiResponse, ErrorResponse},
-    routes::webhooks::PaymentWebhookEvent,
+    routes::{users::lock_active_users_shared, webhooks::PaymentWebhookEvent},
     services::payment_gateway::{charge_gateway, GatewayOutcome},
 };
 
@@ -67,6 +67,15 @@ pub struct TopupWebhookRow {
 
 async fn insert_pending_topup(db: &PgPool, user_id: Uuid, amount: i64) -> AppResult<TopupResponse> {
     let mut tx = db.begin().await?;
+
+    // Serializes with account deletion: a deleted user cannot start a top-up, and a deletion
+    // cannot slip in between and miss this PENDING row.
+    if lock_active_users_shared(&mut tx, &[user_id])
+        .await?
+        .is_empty()
+    {
+        return Err(AppError::NotFound("Wallet not found".into()));
+    }
 
     let topup = sqlx::query_as!(
         TopupResponse,

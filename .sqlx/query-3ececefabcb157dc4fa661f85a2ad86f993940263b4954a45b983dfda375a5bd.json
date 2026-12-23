@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT\n                EXISTS (\n                    SELECT 1 FROM wallet_topups WHERE user_id = $1 AND status = $2\n                ) AS \"pending_topups!\",\n                EXISTS (\n                    SELECT 1 FROM orders WHERE user_id = $1 AND status IN ($3, $4)\n                ) AS \"open_orders!\"\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "pending_topups!",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 1,
+        "name": "open_orders!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "3ececefabcb157dc4fa661f85a2ad86f993940263b4954a45b983dfda375a5bd"
+}

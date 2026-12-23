@@ -27,6 +27,7 @@ use crate::{
     middleware::auth::AuthUser,
     response::{ApiResponse, ErrorResponse},
     routes::mock_gateway::MockChargeResponse,
+    routes::users::lock_active_users_shared,
     services::payment_gateway::{charge_gateway, GatewayOutcome},
 };
 
@@ -141,6 +142,14 @@ async fn create_order_tx1(
     payload: &ProductCheckoutRequest,
 ) -> AppResult<(Uuid, i64, Vec<ProductCheckoutItemResponse>)> {
     let mut tx = db.begin().await?;
+
+    // Shared per-user lock so account deletion cannot race with a new unpaid order.
+    if lock_active_users_shared(&mut tx, &[user_id])
+        .await?
+        .is_empty()
+    {
+        return Err(AppError::NotFound("Account not found".into()));
+    }
 
     let product_ids: Vec<i32> = payload.items.iter().map(|i| i.product_id).collect();
     let qtys: Vec<i32> = payload.items.iter().map(|i| i.qty).collect();

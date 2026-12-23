@@ -1322,3 +1322,119 @@ async fn topup_rejected_by_gateway_is_marked_failed() {
     assert_eq!(topup_status, "FAILED");
 }
 
+async fn delete_account(client: &Client, base_url: &str, cookie: &str) -> u16 {
+    client
+        .delete(format!("{base_url}/api/users/me"))
+        .header(header::COOKIE, cookie)
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+#[tokio::test]
+async fn delete_account_is_blocked_while_topup_or_order_is_unpaid() {
+    let _guard = TEST_LOCK.lock().await;
+    let env = setup().await;
+    let client = Client::new();
+
+    let product_id: i32 = sqlx::query_scalar(
+        "INSERT INTO products (name, price_idr, stock) VALUES ('Mouse', 25000, 3) RETURNING id",
+    )
+    .fetch_one(&env.db)
+    .await
+    .unwrap();
+
+    let (_, _, cookie) =
+        register_and_login(&client, &env.base_url, "del@test.local", "StrongPass123!").await;
+
+    let (status, topup) =
+        create_topup(&client, &env.base_url, &cookie, Uuid::new_v4(), 30_000).await;
+    assert_eq!(status, 201, "{topup}");
+    let topup_id = topup["data"]["id"].as_str().unwrap().to_string();
+
+    let checkout: Value = client
+        .post(format!("{}/api/checkout", env.base_url))
+        .header(header::COOKIE, &cookie)
+        .header("Idempotency-Key", Uuid::new_v4().to_string())
+        .json(
+            &json!({ "items": [{ "product_id": product_id, "qty": 1 }], "expected_total": 25000 }),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let order_id = checkout["data"]["id"].as_str().unwrap().to_string();
+
+    assert_eq!(delete_account(&client, &env.base_url, &cookie).await, 409);
+
+    let expire_topup = send_signed_webhook(
+        &client,
+        &env.base_url,
+        json!({ "reference_id": topup_id, "event": "EXPIRED", "amount": 30_000 }),
+    )
+    .await;
+    assert_eq!(expire_topup, 200);
+    // The unpaid order still blocks deletion.
+    assert_eq!(delete_account(&client, &env.base_url, &cookie).await, 409);
+
+    let expire_order = send_signed_webhook(
+        &client,
+        &env.base_url,
+        json!({ "reference_id": order_id, "event": "EXPIRED", "amount": 25_000 }),
+    )
+    .await;
+    assert_eq!(expire_order, 200);
+    assert_eq!(delete_account(&client, &env.base_url, &cookie).await, 200);
+}
+
+#[tokio::test]
+async fn topup_started_during_account_deletion_waits_and_is_rejected() {
+    let _guard = TEST_LOCK.lock().await;
+    let env = setup().await;
+    let client = Client::new();
+
+    let (uid, _, cookie) =
+        register_and_login(&client, &env.base_url, "race@test.local", "StrongPass123!").await;
+
+    // Simulate an in-flight account deletion: user row locked and soft-deleted, not committed.
+    let mut deletion = env.db.begin().await.unwrap();
+    sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+        .bind(uid)
+        .execute(&mut *deletion)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE users SET deleted_at = NOW() WHERE id = $1")
+        .bind(uid)
+        .execute(&mut *deletion)
+        .await
+        .unwrap();
+
+    let topup = {
+        let c = client.clone();
+        let base = env.base_url.clone();
+        let ck = cookie.clone();
+        tokio::spawn(async move { create_topup(&c, &base, &ck, Uuid::new_v4(), 50_000).await.0 })
+    };
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !topup.is_finished(),
+        "top-up must wait for the deletion to finish"
+    );
+
+    deletion.commit().await.unwrap();
+    assert_eq!(topup.await.unwrap(), 404);
+
+    let rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*)::BIGINT FROM wallet_topups WHERE user_id = $1")
+            .bind(uid)
+            .fetch_one(&env.db)
+            .await
+            .unwrap();
+    assert_eq!(rows, 0, "no PENDING top-up may exist for a deleted user");
+}
+

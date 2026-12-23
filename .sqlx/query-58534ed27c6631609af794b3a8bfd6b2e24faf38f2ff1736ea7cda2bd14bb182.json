@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT a.id, a.user_id AS \"user_id!\"\n            FROM accounts a\n            JOIN users u ON u.id = a.user_id\n            WHERE a.user_id = ANY($1)\n              AND a.account_type = $2\n              AND u.deleted_at IS NULL\n        ",
+  "query": "\n            SELECT a.id, a.user_id AS \"user_id!\"\n            FROM accounts a\n            WHERE a.user_id = ANY($1)\n              AND a.account_type = $2\n        ",
   "describe": {
     "columns": [
       {
@@ -25,5 +25,5 @@
       true
     ]
   },
-  "hash": "3ed12f33d9c70c67ec6ba29ae4b2ff47347c805bc025664aea8568de5777ba23"
+  "hash": "58534ed27c6631609af794b3a8bfd6b2e24faf38f2ff1736ea7cda2bd14bb182"
 }

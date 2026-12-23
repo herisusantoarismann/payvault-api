@@ -23,6 +23,7 @@ use crate::{
     },
     middleware::auth::AuthUser,
     response::{ApiResponse, ErrorResponse},
+    routes::users::lock_active_users_shared,
 };
 
 #[derive(Deserialize, IntoParams)]
@@ -174,15 +175,25 @@ async fn execute_transfer_tx(
 ) -> AppResult<(StatusCode, Json<ApiResponse<TransferResponse>>)> {
     let mut tx = db.begin().await?;
 
+    // Shared per-user locks (users before accounts, everywhere) so neither side can be
+    // deleted mid-transfer: a recipient deleted first is rejected, and a deletion that comes
+    // second sees the credited balance and refuses.
+    let active_users =
+        lock_active_users_shared(&mut tx, &[sender_user_id, recipient_user_id]).await?;
+    if !active_users.contains(&sender_user_id) {
+        return Err(AppError::NotFound("Sender wallet not found".into()));
+    }
+    if !active_users.contains(&recipient_user_id) {
+        return Err(AppError::NotFound("Recipient wallet not found".into()));
+    }
+
     let accounts = sqlx::query_as!(
         AccountOwnerRow,
         r#"
             SELECT a.id, a.user_id AS "user_id!"
             FROM accounts a
-            JOIN users u ON u.id = a.user_id
             WHERE a.user_id = ANY($1)
               AND a.account_type = $2
-              AND u.deleted_at IS NULL
         "#,
         &[sender_user_id, recipient_user_id][..],
         AccountType::UserWallet as AccountType,
