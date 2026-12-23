@@ -25,10 +25,6 @@ pub enum OrderStatus {
     Expired,
 }
 
-pub fn is_terminal_order_status(status: OrderStatus) -> bool {
-    status.is_terminal()
-}
-
 impl OrderStatus {
     pub fn is_terminal(self) -> bool {
         matches!(

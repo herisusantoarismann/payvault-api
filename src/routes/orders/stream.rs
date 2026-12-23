@@ -1,4 +1,4 @@
-use std::convert::Infallible;
+use std::{convert::Infallible, sync::atomic::Ordering, time::Duration};
 
 use axum::{
     extract::{Path, State},
@@ -16,7 +16,11 @@ use crate::{
     response::ErrorResponse,
 };
 
-use super::{is_terminal_order_status, OrderStatus};
+use super::OrderStatus;
+
+/// Matches the access-token TTL: a stream never outlives the session that opened it by much.
+const SSE_MAX_LIFETIME: Duration = Duration::from_secs(15 * 60);
+const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 struct OrderStreamRow {
     id: Uuid,
@@ -35,8 +39,54 @@ fn serialize_event(order_id: Uuid, status: OrderStatus) -> Option<String> {
 
 fn is_terminal_payload(payload: &str) -> bool {
     serde_json::from_str::<OrderStatusPayload>(payload)
-        .map(|p| is_terminal_order_status(p.status))
+        .map(|p| p.status.is_terminal())
         .unwrap_or(false)
+}
+
+enum StreamStep {
+    Continue,
+    Close,
+}
+
+/// Reads the order's current status and forwards it if it differs from `last_status`.
+async fn send_if_changed(
+    state: &AppState,
+    tx: &mpsc::Sender<String>,
+    order_id: Uuid,
+    user_id: Uuid,
+    last_status: &mut OrderStatus,
+) -> StreamStep {
+    let latest = sqlx::query_as!(
+        OrderStreamRow,
+        r#"
+            SELECT id, status AS "status: OrderStatus"
+            FROM orders
+            WHERE id = $1 AND user_id = $2
+        "#,
+        order_id,
+        user_id,
+    )
+    .fetch_optional(&state.db)
+    .await;
+
+    let Ok(Some(latest)) = latest else {
+        return StreamStep::Continue;
+    };
+    if latest.status == *last_status {
+        return StreamStep::Continue;
+    }
+
+    *last_status = latest.status;
+    if let Some(payload) = serialize_event(latest.id, latest.status) {
+        if tx.send(payload).await.is_err() {
+            return StreamStep::Close;
+        }
+    }
+    if latest.status.is_terminal() {
+        StreamStep::Close
+    } else {
+        StreamStep::Continue
+    }
 }
 
 #[utoipa::path(
@@ -81,38 +131,33 @@ pub async fn stream_order_status(
             }
         }
 
-        if is_terminal_order_status(order.status) {
+        if order.status.is_terminal() {
             return;
         }
 
-        if let Ok(Some(latest)) = sqlx::query_as!(
-            OrderStreamRow,
-            r#"
-                SELECT id, status AS "status: OrderStatus"
-                FROM orders
-                WHERE id = $1 AND user_id = $2
-            "#,
-            order.id,
-            auth.user_id,
-        )
-        .fetch_optional(&state.db)
-        .await
-        {
-            if latest.status != order.status {
-                if let Some(payload) = serialize_event(latest.id, latest.status) {
-                    if tx.send(payload).await.is_err() {
-                        return;
-                    }
-                }
-                if is_terminal_order_status(latest.status) {
-                    return;
-                }
-            }
+        // Re-read after subscribing so a transition that happened in between is not missed.
+        let mut last_status = order.status;
+        match send_if_changed(&state, &tx, order.id, auth.user_id, &mut last_status).await {
+            StreamStep::Continue => {}
+            StreamStep::Close => return,
         }
+
+        // Auth is only checked on connect, so cap the stream's lifetime; EventSource clients
+        // reconnect automatically and re-authenticate.
+        let deadline = tokio::time::Instant::now() + SSE_MAX_LIFETIME;
+        let mut shutdown_check = tokio::time::interval(SHUTDOWN_POLL_INTERVAL);
 
         loop {
             tokio::select! {
                 _ = tx.closed() => break,
+                _ = tokio::time::sleep_until(deadline) => break,
+                // Graceful shutdown waits for open connections, so end long-lived streams
+                // instead of holding the server open until it is killed.
+                _ = shutdown_check.tick() => {
+                    if state.is_shutting_down.load(Ordering::Relaxed) {
+                        break;
+                    }
+                }
                 msg = broadcast_rx.recv() => {
                     match msg {
                         Ok(payload) => {
@@ -121,7 +166,13 @@ pub async fn stream_order_status(
                                 break;
                             }
                         }
-                        Err(RecvError::Lagged(_)) => continue,
+                        // We dropped events; the DB is the source of truth, so re-read it.
+                        Err(RecvError::Lagged(_)) => {
+                            match send_if_changed(&state, &tx, order.id, auth.user_id, &mut last_status).await {
+                                StreamStep::Continue => {}
+                                StreamStep::Close => break,
+                            }
+                        }
                         Err(RecvError::Closed) => break,
                     }
                 }
