@@ -1,7 +1,7 @@
 import http from 'k6/http';
 import { check, sleep } from 'k6';
 
-const BASE_URL = __ENV.BASE_URL || 'http://127.0.0.1:18080';
+const BASE_URL = __ENV.BASE_URL || 'http://127.0.0.1:8080';
 const TEST_EMAIL = __ENV.TEST_EMAIL || 'k6_load@test.local';
 const TEST_PASSWORD = __ENV.TEST_PASSWORD || 'TestUser123!';
 const PRODUCT_ID = Number(__ENV.PRODUCT_ID || 1);
