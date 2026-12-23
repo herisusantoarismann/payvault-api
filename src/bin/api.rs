@@ -16,6 +16,12 @@ use tracing_subscriber::EnvFilter;
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     dotenvy::dotenv().ok();
 
+    // `api healthcheck` is used by the container healthcheck: the slim runtime image has no
+    // curl, so the binary probes its own readiness endpoint and reports via the exit code.
+    if std::env::args().nth(1).as_deref() == Some("healthcheck") {
+        std::process::exit(if healthcheck().await { 0 } else { 1 });
+    }
+
     tracing_subscriber::fmt()
         .json()
         .with_env_filter(
@@ -86,4 +92,16 @@ async fn shutdown_signal(shutdown_flag: Arc<AtomicBool>) {
 
     shutdown_flag.store(true, Ordering::SeqCst);
     tracing::info!("Shutdown signal received, stopping server...");
+}
+
+async fn healthcheck() -> bool {
+    let port = std::env::var("APP_PORT").unwrap_or_else(|_| "8080".to_string());
+    let url = format!("http://127.0.0.1:{port}/readyz");
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+    else {
+        return false;
+    };
+    matches!(client.get(&url).send().await, Ok(resp) if resp.status().is_success())
 }

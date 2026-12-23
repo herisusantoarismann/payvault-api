@@ -63,6 +63,12 @@ jobs:
       - name: Run database migrations
         run: sqlx migrate run --database-url "$DATABASE_TEST_URL"
 
+      - name: Verify .sqlx offline query cache is up to date
+        env:
+          SQLX_OFFLINE: "false"
+          DATABASE_URL: ${{ env.DATABASE_TEST_URL }}
+        run: cargo sqlx prepare --check -- --all-targets
+
       - name: Run unit tests
         run: |
           cargo test --lib

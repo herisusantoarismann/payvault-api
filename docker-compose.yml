@@ -60,6 +60,13 @@ services:
       PAYMENT_GATEWAY_STATUS_URL: ${PAYMENT_GATEWAY_STATUS_URL:-http://api:8080/mock/gateway/status}
     ports:
       - "8080:8080"
+    healthcheck:
+      # The API binary probes its own /readyz (DB + Redis); start_period covers migrations.
+      test: ["CMD", "api", "healthcheck"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
 
   worker:
     build: .
@@ -71,8 +78,9 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      # Migrations run on API startup, so wait until the API reports ready.
       api:
-        condition: service_started
+        condition: service_healthy
     environment:
       DATABASE_URL: postgres://payvault:payvault_dev_password@postgres:5432/payvault
       REDIS_URL: redis://redis:6379/0
