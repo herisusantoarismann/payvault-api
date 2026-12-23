@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT p.id\n            FROM products p\n            JOIN order_items oi ON oi.product_id = p.id\n            WHERE oi.order_id = $1\n            ORDER BY p.id ASC\n            FOR UPDATE OF p\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int4"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "28c6fa2599a9fc8588a8ddb6af80847412652929c4af833600f78d2fa149f463"
+}

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use axum::{
     extract::State,
@@ -48,7 +48,11 @@ pub struct ProductCheckoutItem {
 #[derive(Deserialize, Serialize, ToSchema, Validate)]
 pub struct ProductCheckoutRequest {
     #[validate(
-        length(min = 1, message = "Order must contain at least 1 item"),
+        length(
+            min = 1,
+            max = 100,
+            message = "Order must contain between 1 and 100 items"
+        ),
         nested
     )]
     pub items: Vec<ProductCheckoutItem>,
@@ -110,6 +114,25 @@ pub fn check_no_duplicates(items: &[ProductCheckoutItem]) -> AppResult<()> {
     Ok(())
 }
 
+async fn lock_products_in_id_order(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    product_ids: &[i32],
+) -> Result<(), sqlx::Error> {
+    sqlx::query_scalar!(
+        r#"
+            SELECT id
+            FROM products
+            WHERE id = ANY($1)
+            ORDER BY id ASC
+            FOR UPDATE
+        "#,
+        product_ids,
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 async fn create_order_tx1(
     db: &PgPool,
     user_id: Uuid,
@@ -120,6 +143,11 @@ async fn create_order_tx1(
 
     let product_ids: Vec<i32> = payload.items.iter().map(|i| i.product_id).collect();
     let qtys: Vec<i32> = payload.items.iter().map(|i| i.qty).collect();
+
+    // `UPDATE ... FROM unnest(...)` locks rows in join-plan order, not by id. Take the row
+    // locks explicitly in ascending id order first so concurrent checkouts, cancels and
+    // webhooks always acquire product locks in the same order (no deadlocks).
+    lock_products_in_id_order(&mut tx, &product_ids).await?;
 
     let updated_rows = sqlx::query_as!(
         ProductLockedRow,
@@ -148,16 +176,16 @@ async fn create_order_tx1(
     let mut checkout_items = Vec::with_capacity(payload.items.len());
     let mut unit_prices = Vec::with_capacity(payload.items.len());
 
+    let products_by_id: HashMap<i32, &ProductLockedRow> =
+        updated_rows.iter().map(|p| (p.id, p)).collect();
+
     for item in &payload.items {
-        let product = updated_rows
-            .iter()
-            .find(|p| p.id == item.product_id)
-            .ok_or_else(|| {
-                AppError::BadRequest(format!(
-                    "Insufficient stock for product {}",
-                    item.product_id
-                ))
-            })?;
+        let product = products_by_id.get(&item.product_id).ok_or_else(|| {
+            AppError::BadRequest(format!(
+                "Insufficient stock for product {}",
+                item.product_id
+            ))
+        })?;
 
         let subtotal = product
             .price_idr
@@ -466,6 +494,37 @@ pub async fn checkout_products(
         GatewayOutcome::Ambiguous(err) => {
             compensate_or_defer(&state, order_id, &scoped_idem_key, false).await?;
             Err(err)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request_with_items(count: i32) -> ProductCheckoutRequest {
+        ProductCheckoutRequest {
+            items: (1..=count)
+                .map(|product_id| ProductCheckoutItem { product_id, qty: 1 })
+                .collect(),
+            expected_total: 0,
+        }
+    }
+
+    #[test]
+    fn checkout_accepts_up_to_100_items() {
+        assert!(request_with_items(1).validate().is_ok());
+        assert!(request_with_items(100).validate().is_ok());
+    }
+
+    #[test]
+    fn checkout_rejects_empty_or_more_than_100_items() {
+        for count in [0, 101] {
+            let err: AppError = request_with_items(count).validate().unwrap_err().into();
+            assert!(
+                matches!(err, AppError::BadRequest(ref msg) if msg == "Order must contain between 1 and 100 items"),
+                "count {count}: {err:?}"
+            );
         }
     }
 }

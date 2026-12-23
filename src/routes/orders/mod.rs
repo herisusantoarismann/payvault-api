@@ -55,19 +55,30 @@ pub async fn restore_order_stock(
     tx: &mut Transaction<'_, Postgres>,
     order_id: Uuid,
 ) -> Result<(), sqlx::Error> {
+    // ORDER BY inside the UPDATE's subquery does not control lock order, so lock the
+    // affected products in ascending id order first (same order checkout uses).
+    sqlx::query_scalar!(
+        r#"
+            SELECT p.id
+            FROM products p
+            JOIN order_items oi ON oi.product_id = p.id
+            WHERE oi.order_id = $1
+            ORDER BY p.id ASC
+            FOR UPDATE OF p
+        "#,
+        order_id,
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+
     sqlx::query!(
         r#"
             UPDATE products p
             SET stock = p.stock + oi.qty,
                 version = p.version + 1,
                 updated_at = NOW()
-            FROM (
-                SELECT product_id, qty
-                FROM order_items
-                WHERE order_id = $1
-                ORDER BY product_id ASC
-            ) oi
-            WHERE p.id = oi.product_id
+            FROM order_items oi
+            WHERE oi.order_id = $1 AND p.id = oi.product_id
         "#,
         order_id,
     )

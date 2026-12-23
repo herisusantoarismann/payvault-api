@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE products p\n            SET stock = p.stock + oi.qty,\n                version = p.version + 1,\n                updated_at = NOW()\n            FROM order_items oi\n            WHERE oi.order_id = $1 AND p.id = oi.product_id\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e613434f4f8bf7f2f78d9d76ae4d188c1f07c90ad1d8caebbe8c1357954836cb"
+}
