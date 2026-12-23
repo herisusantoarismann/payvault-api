@@ -20,7 +20,9 @@ use crate::{
 };
 
 pub const MAX_OUTBOX_ATTEMPTS: i32 = 5;
-pub const OUTBOX_BATCH_SIZE: i64 = 10;
+pub const OUTBOX_BATCH_SIZE: i64 = 50;
+/// Upper bound of batches per drain so a huge backlog still yields to shutdown checks.
+pub const OUTBOX_MAX_BATCHES_PER_DRAIN: usize = 20;
 pub const OUTBOX_LEASE_SECS: f64 = 30.0;
 pub const RECONCILE_BATCH_SIZE: i64 = 32;
 pub const RECONCILE_CONCURRENCY: usize = 8;
@@ -222,6 +224,22 @@ pub async fn process_outbox_batch(state: &AppState) -> Result<usize, sqlx::Error
     }
 
     Ok(count)
+}
+
+/// Processes outbox batches back to back until the queue is (momentarily) empty.
+///
+/// A single batch per poll tick caps throughput at `OUTBOX_BATCH_SIZE` per tick; draining
+/// keeps up with bursts while `OUTBOX_MAX_BATCHES_PER_DRAIN` bounds one call's runtime.
+pub async fn drain_outbox(state: &AppState) -> Result<usize, sqlx::Error> {
+    let mut total = 0;
+    for _ in 0..OUTBOX_MAX_BATCHES_PER_DRAIN {
+        let processed = process_outbox_batch(state).await?;
+        total += processed;
+        if (processed as i64) < OUTBOX_BATCH_SIZE {
+            break;
+        }
+    }
+    Ok(total)
 }
 
 struct ReconcileOutcome {

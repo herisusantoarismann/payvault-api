@@ -9,14 +9,16 @@ use std::{
 use payvault_api::{
     config::AppState,
     services::worker::{
-        audit_ledger, cleanup_idempotency_keys, cleanup_sent_outbox_events, process_outbox_batch,
+        audit_ledger, cleanup_idempotency_keys, cleanup_sent_outbox_events, drain_outbox,
         reconcile_stale_orders,
     },
 };
+use tokio::{sync::watch, time::MissedTickBehavior};
 use tracing_subscriber::EnvFilter;
 
 const OUTBOX_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const CRON_INTERVAL: Duration = Duration::from_secs(60);
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 
 async fn shutdown_signal(flag: Arc<AtomicBool>) {
     let ctrl_c = async {
@@ -66,17 +68,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     tracing::info!("PayVault worker started");
 
-    let mut outbox_tick = tokio::time::interval(OUTBOX_POLL_INTERVAL);
-    let mut cron_tick = tokio::time::interval(CRON_INTERVAL);
+    // Outbox and cron jobs run as independent tasks so a long reconciliation pass never
+    // stalls receipt delivery (and vice versa).
+    let (stop_tx, stop_rx) = watch::channel(false);
 
-    while !shutdown_flag.load(Ordering::SeqCst) {
-        tokio::select! {
-            _ = outbox_tick.tick() => {
-                if let Err(err) = process_outbox_batch(&state).await {
+    let outbox_task = {
+        let state = state.clone();
+        let mut stop = stop_rx.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(OUTBOX_POLL_INTERVAL);
+            tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = tick.tick() => {}
+                    _ = stop.changed() => break,
+                }
+                if let Err(err) = drain_outbox(&state).await {
                     tracing::error!(error = %err, "Outbox poller error");
                 }
             }
-            _ = cron_tick.tick() => {
+        })
+    };
+
+    let cron_task = {
+        let state = state.clone();
+        let mut stop = stop_rx;
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(CRON_INTERVAL);
+            tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = tick.tick() => {}
+                    _ = stop.changed() => break,
+                }
                 if let Err(err) = reconcile_stale_orders(&state).await {
                     tracing::error!(error = %err, "Order reconciliation error");
                 }
@@ -90,6 +114,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     tracing::error!(error = %err, "Ledger audit error");
                 }
             }
+        })
+    };
+
+    // On shutdown, wake both jobs; each finishes its current iteration and then exits.
+    while !shutdown_flag.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let _ = stop_tx.send(true);
+    for task in [outbox_task, cron_task] {
+        if tokio::time::timeout(SHUTDOWN_GRACE, task).await.is_err() {
+            tracing::warn!("Worker job did not finish within shutdown grace period");
         }
     }
 

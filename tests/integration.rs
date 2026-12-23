@@ -9,7 +9,7 @@ use payvault_api::{
         cache::clear_l1_cache, circuit_breaker::CircuitBreaker, hmac::sign_hmac_sha256,
         order_events::OrderEventHub,
     },
-    services::worker::reconcile_stale_orders,
+    services::worker::{drain_outbox, reconcile_stale_orders, OUTBOX_BATCH_SIZE},
 };
 use reqwest::{header, Client};
 use serde_json::{json, Value};
@@ -1075,5 +1075,34 @@ async fn register_ip_rate_limit_ignores_spoofed_forwarded_for() {
         "statuses: {statuses:?}"
     );
     assert_eq!(statuses[10], 429, "statuses: {statuses:?}");
+}
+
+#[tokio::test]
+async fn drain_outbox_processes_backlog_larger_than_one_batch() {
+    let _guard = TEST_LOCK.lock().await;
+    let env = setup().await;
+
+    let backlog = OUTBOX_BATCH_SIZE * 2 + 7;
+    sqlx::query(
+        r#"
+            INSERT INTO outbox_events (event_type, payload, queue_tier, status)
+            SELECT 'SEND_RECEIPT', jsonb_build_object('n', g), 'bulk', 'PENDING'
+            FROM generate_series(1, $1) AS g
+        "#,
+    )
+    .bind(backlog)
+    .execute(&env.db)
+    .await
+    .unwrap();
+
+    let processed = drain_outbox(&env.state).await.unwrap();
+    assert_eq!(processed as i64, backlog);
+
+    let pending: i64 =
+        sqlx::query_scalar("SELECT COUNT(*)::BIGINT FROM outbox_events WHERE status = 'PENDING'")
+            .fetch_one(&env.db)
+            .await
+            .unwrap();
+    assert_eq!(pending, 0);
 }
 
